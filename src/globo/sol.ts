@@ -80,3 +80,26 @@ export function vetorSolar(d: Date): [number, number, number] {
   const lb = (lng * Math.PI) / 180;
   return [Math.cos(fi) * Math.sin(lb), Math.sin(fi), Math.cos(fi) * Math.cos(lb)];
 }
+
+/**
+ * O INSTANTE DA LINHA DO TEMPO, EM UTC.
+ *
+ * O terminador estava preso à hora em que a página abriu: o globo nascia com
+ * `new Date()` e nada mais o movia -- `setTime` existia nos dois motores e
+ * não era chamado por ninguém. O efeito era o pior possível para um programa
+ * de previsão: arrastar a linha do tempo mudava o vento, a chuva e a
+ * temperatura, e a noite ficava parada onde estava no momento do carregamento.
+ *
+ * Dia e hora da linha do tempo são os do GFS, e o GFS é UTC -- o mesmo
+ * instante que a rota de campos recebe. Entrada inválida devolve `null`, e
+ * quem chama mantém a hora anterior em vez de pôr o Sol em 1970.
+ */
+export function instanteDaLinhaDoTempo(dia: string, hora: number): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dia) || !Number.isFinite(hora)) return null;
+  const [a, m, d] = dia.split('-').map(Number);
+  const t = Date.UTC(a, m - 1, d) + hora * 3600e3;
+  // Date.UTC aceita 31 de fevereiro e rola para março; a data tem que existir.
+  const base = new Date(Date.UTC(a, m - 1, d));
+  if (base.getUTCMonth() !== m - 1 || base.getUTCDate() !== d) return null;
+  return new Date(t);
+}

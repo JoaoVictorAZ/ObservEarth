@@ -242,7 +242,16 @@ button { border: none; background: none; cursor: pointer; }
 
 /* ------------------------------------------------------------ estrutura -- */
 .app { position: relative; width: 100%; height: 100%; background: var(--void); }
-.stage { position: absolute; inset: 0; }
+/* O PALCO É UM CONTEXTO DE EMPILHAMENTO, e isso é correção de 26/09/2026.
+   Os rótulos de lugar do globo são elementos HTML (three-globe os cria via
+   `htmlElementsData`), e viviam dentro de `.scene-container`, que tem
+   `position: relative` com `z-index: auto` -- ou seja, NÃO cria contexto. O
+   z-index que a biblioteca põe em cada rótulo competia então diretamente com
+   o das janelas, e "ILHAS MALVINAS" aparecia escrito por cima do painel do
+   recorte 3D e da legenda do vento.
+   `z-index: 0` aqui prende tudo o que é do globo abaixo de qualquer coisa com
+   z-index >= 1, que é onde as janelas vivem. */
+.stage { position: absolute; inset: 0; z-index: 0; }
 
 /* A CAIXA DO MOTOR. Cobre o palco inteiro, e é a única coisa que o motor
    monta e desmonta — o cleanup dele chama `replaceChildren()`, que apagaria
@@ -913,6 +922,34 @@ button { border: none; background: none; cursor: pointer; }
   font-weight: 400;
   letter-spacing: 0.05em;
   color: rgba(203, 217, 238, 0.5);
+}
+
+/* ------------------------------------------------------- NOME DE ÁREA
+   Unidade de conservação, terra indígena, mancha urbana. É o nome de uma
+   REGIÃO, não de um lugar: ele não tem ponto, porque não há um ponto onde ela
+   esteja — a âncora é o polo de inacessibilidade do polígono (polylabel), que
+   é o ponto mais interno dele, e não o centroide (que cai FORA de uma forma de
+   banana).
+
+   A distinção com o topônimo é TIPOGRÁFICA, e não de cor: itálico, caixa
+   normal, peso baixo. Cor carregando significado é reservado aos centros de
+   pressão, onde alta e baixa são categorias opostas — abrir essa exceção aqui
+   gastaria o único canal que o sistema guardou para isso.               */
+.geo-label--area {
+  font-size: 9.5px;
+  font-weight: 400;
+  font-style: italic;
+  letter-spacing: 0.03em;
+  max-width: 11rem;
+  text-align: center;
+  line-height: 1.15;
+  color: rgba(224, 238, 230, 0.78);
+  text-shadow: 0 0 5px rgba(0, 0, 0, 0.9), 0 1px 2px rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+  /* Nome de unidade de conservação é longo ("Área de Proteção Ambiental
+     Cananéia-Iguape-Peruíbe"): sem quebra ele atravessaria o disco do globo. */
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 /* cidade: ponto + nome, como carta náutica */

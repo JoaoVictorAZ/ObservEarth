@@ -62,12 +62,17 @@ ok("o limiar é ajustável, e o padrão fica entre os dois casos", () => {
 // O calculo de bytes desconta o preenchimento do base64. Sem isso o tamanho sai
 // ~33% maior, e um arquivo vazio poderia cruzar o limiar por arredondamento.
 ok("o tamanho desconta o preenchimento `=` do base64", () => {
+  // 4000 caracteres de base64 = 3000 bytes. Com dois `=` no fim, 2998.
+  //
+  // A PRIMEIRA VERSAO DESTE TESTE ERRAVA A CONTA e exigia que 2998 passasse
+  // num limiar de 2999. Ficou vermelho desde que foi escrito, e o registro da
+  // migracao o carregou como "falha preexistente" por tres etapas -- quando era
+  // aritmetica de uma linha.
   const semPad = "data:image/png;base64," + "A".repeat(4000);
   const comPad = "data:image/png;base64," + "A".repeat(3998) + "==";
-  assert.equal(pareceVazio(semPad, 2999), false);
-  assert.equal(pareceVazio(comPad, 2999), false);
-  // 4000 caracteres = 3000 bytes; com dois `=` sao 2998, abaixo do limiar.
-  assert.equal(pareceVazio(comPad, 3000), true);
+  assert.equal(pareceVazio(semPad, 3000), false, "3000 bytes no limiar de 3000");
+  assert.equal(pareceVazio(comPad, 2998), false, "2998 bytes no limiar de 2998");
+  assert.equal(pareceVazio(comPad, 2999), true, "2998 bytes nao alcancam 2999");
 });
 
 console.log("\no nome do arquivo");

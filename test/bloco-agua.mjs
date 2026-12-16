@@ -20,7 +20,9 @@ import { aguaDoBloco, kmDeMetros } from "../src/bloco/geometria.ts";
 let n = 0;
 const ok = (nome, fn) => { fn(); n++; console.log(`  ok  ${nome}`); };
 
-const EXAG = 10;
+// Sem exagero: desde a E5.2 a geometria sai em metros reais e o exagero
+// vertical e' `escala.y` do grupo, aplicado no shader. Passar um fator aqui
+// testaria uma conversao que nao existe mais.
 
 /**
  * Uma malha 3x3 com as altitudes que se pedir.
@@ -33,20 +35,20 @@ function malha(alts, nx = 3, ny = 3) {
     for (let i = 0; i < nx; i++) {
       const k = j * nx + i;
       posicao[k * 3] = i;
-      posicao[k * 3 + 1] = kmDeMetros(altitude[k], EXAG);
+      posicao[k * 3 + 1] = kmDeMetros(altitude[k], 1);
       posicao[k * 3 + 2] = j;
     }
   }
   return { posicao, altitude, indice: new Uint32Array(0), vertices: nx * ny, triangulos: 0 };
 }
 
-const y0 = kmDeMetros(0, EXAG);
+const y0 = kmDeMetros(0, 1);
 
 console.log("\nnão há água sobre terra seca");
 
 ok("um recorte inteiramente emerso não gera geometria nenhuma", () => {
   const m = malha([10, 20, 30, 40, 50, 60, 70, 80, 90]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   assert.equal(a.triangulos, 0, "inventou água num bloco sem mar");
 });
 
@@ -57,7 +59,7 @@ ok("a superfície só cobre células com os QUATRO cantos de mar", () => {
     -50, -50, 100,
     -50, -50, 100,
   ]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   // Vertices de SUPERFICIE, todos no zero e todos do lado submerso.
   for (let v = 0; v < a.superficie.length; v++) {
     if (a.superficie[v] < 0.5) continue;
@@ -75,7 +77,7 @@ ok("cada vértice carrega a própria profundidade, nunca negativa", () => {
     -10, -200, -3000,
     -10, -200, -3000,
   ]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   assert.ok(a.triangulos > 0);
   let mx = 0;
   for (const p of a.profundidade) {
@@ -91,7 +93,7 @@ ok("vértice emerso na borda entra com coluna zero", () => {
     500, -20, -20,
     500, -20, -20,
   ]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   let temZero = false;
   for (const p of a.profundidade) if (p === 0) temZero = true;
   assert.ok(temZero, "a borda emersa devia entrar com coluna zero");
@@ -108,7 +110,7 @@ ok("uma bacia no meio do recorte, cercada de terra, fica seca", () => {
     100, -80, 100,
     100, 100, 100,
   ]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   assert.equal(a.triangulos, 0, "encheu uma depressão fechada de água");
 });
 
@@ -118,7 +120,7 @@ ok("a mesma bacia, aberta na borda, vira mar", () => {
     -80, -80, 100,
     100, 100, 100,
   ]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   assert.ok(a.triangulos > 0, "não reconheceu água ligada à borda");
 });
 
@@ -133,15 +135,15 @@ ok("uma costa rasa oscilando em torno de zero não vira mar com limiar", () => {
     -2, -1, -2,
     -1, -2, -1,
   ]);
-  assert.ok(aguaDoBloco(m, 3, 3, EXAG, 0).triangulos > 0,
+  assert.ok(aguaDoBloco(m, 3, 3, 0).triangulos > 0,
             "com limiar zero devia alagar — é o comportamento cru");
-  assert.equal(aguaDoBloco(m, 3, 3, EXAG, 3).triangulos, 0,
+  assert.equal(aguaDoBloco(m, 3, 3, 3).triangulos, 0,
                "com limiar de 3 m o ruído devia ficar seco");
 });
 
 ok("água funda atravessa qualquer limiar razoável", () => {
   const m = malha(new Array(9).fill(-400));
-  assert.ok(aguaDoBloco(m, 3, 3, EXAG, 20).triangulos > 0,
+  assert.ok(aguaDoBloco(m, 3, 3, 20).triangulos > 0,
             "400 m de profundidade sumiram com limiar de 20");
 });
 
@@ -153,7 +155,7 @@ console.log("\nburaco do DEM não vira oceano");
 ok("célula sem dado é ignorada, mesmo com altitude negativa", () => {
   const m = malha(new Array(9).fill(-500));
   const valido = new Uint8Array(9).fill(0);
-  assert.equal(aguaDoBloco(m, 3, 3, EXAG, 0, valido).triangulos, 0,
+  assert.equal(aguaDoBloco(m, 3, 3, 0, valido).triangulos, 0,
                "desenhou água sobre buraco do DEM");
 });
 
@@ -161,7 +163,7 @@ console.log("\na seção existe, e é o que dá volume");
 
 ok("um bloco todo submerso tem superfície E seção", () => {
   const m = malha(new Array(9).fill(-100));
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   let sup = 0, sec = 0;
   for (const s of a.superficie) (s > 0.5 ? sup++ : sec++);
   assert.ok(sup > 0, "sem tampa");
@@ -174,7 +176,7 @@ ok("nenhuma seção passa acima do nível do mar", () => {
     -30, 250, -30,
     -30, -30, -30,
   ]);
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   for (let v = 0; v < a.superficie.length; v++) {
     assert.ok(a.posicao[v * 3 + 1] <= y0 + 1e-9,
               `água acima do zero em y=${a.posicao[v * 3 + 1]}`);
@@ -183,7 +185,7 @@ ok("nenhuma seção passa acima do nível do mar", () => {
 
 ok("os três vetores têm o mesmo número de vértices", () => {
   const m = malha(new Array(9).fill(-40));
-  const a = aguaDoBloco(m, 3, 3, EXAG);
+  const a = aguaDoBloco(m, 3, 3);
   assert.equal(a.posicao.length / 3, a.profundidade.length);
   assert.equal(a.posicao.length / 3, a.superficie.length);
   assert.equal(a.posicao.length / 9, a.triangulos);

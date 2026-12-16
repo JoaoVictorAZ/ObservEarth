@@ -45,10 +45,23 @@ export function bboxDoTile(z, y, x) {
   return [sul, oeste, norte, leste];
 }
 
-/** Grade Mercator do relevo: quadrada, 2^z por 2^z. */
+/**
+ * Grade Mercator do relevo: quadrada, 2^z por 2^z.
+ *
+ * O TETO E 13, e ele mudou em 23/09/2026. Com 12, o recorte 3D pedia nivel 13
+ * e levava 400 em toda requisicao -- uma enxurrada de falhas que o usuario via
+ * como "o terreno parou de melhorar". Achado pela varredura de casos-limite
+ * (tools/varredura.mjs), que ate entao nao enxergava erro de rede.
+ *
+ * Por que 13 e nao 14: a fonte e SRTM a ~30 m. Um pixel de tile no nivel 12
+ * tem 38 m, no 13 tem 19 m (ja interpolado pelo provedor) e no 14, 9,5 m --
+ * puro desenho. O 13 existe porque a malha do recorte amostra 129 pontos por
+ * tile: no nivel 12 isso da 76 m de passo, METADE da resolucao que a fonte
+ * oferece. Com o 13 a malha passa a amostrar no tamanho do pixel da fonte.
+ */
 export function tileMercatorValido(z, y, x) {
   const nz = Number(z), ny = Number(y), nx = Number(x);
-  if (!Number.isInteger(nz) || nz < 0 || nz > 12) return false;
+  if (!Number.isInteger(nz) || nz < 0 || nz > 13) return false;
   if (!Number.isInteger(ny) || !Number.isInteger(nx)) return false;
   const n = 2 ** nz;
   return ny >= 0 && ny < n && nx >= 0 && nx < n;

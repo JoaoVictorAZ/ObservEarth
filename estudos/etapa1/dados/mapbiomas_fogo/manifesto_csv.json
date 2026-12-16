@@ -1,0 +1,9 @@
+{
+  "origem_sha256": "b03e4081c2f3728f91c86ef2be88f2ca59caa17d08af3f025334ef162a571c29",
+  "arquivo": "area_queimada_biomas.csv",
+  "linhas": 2952,
+  "sha256": "ac6c54b1dba0777b9ed4b5ef7e67b371e43a0881c789ae20f1819563a5e5c7bf",
+  "openpyxl": "3.1.5",
+  "aba": "MONTHLY_BURNED_AREAS",
+  "regra": "Uma linha por bioma, mês e ano; células vazias mantidas vazias."
+}

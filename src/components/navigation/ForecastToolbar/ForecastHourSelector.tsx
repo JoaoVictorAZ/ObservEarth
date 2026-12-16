@@ -16,6 +16,7 @@ export const ForecastHourSelector: React.FC = () => {
         FORECAST HOUR
       </span>
       <select
+        aria-label="Hora da previsão"
         style={{
           background: "#121720",
           border: "1px solid #2b3642",

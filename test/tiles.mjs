@@ -1,9 +1,26 @@
 import assert from "node:assert/strict";
-import {
+import { tilesDeReserva, DEGRAUS_DA_RESERVA,
   colunas, linhas, ladoGraus, grausPorPixel, nivelPara, tilesEm, bboxDe,
   tilesMercator, mercY, latDeMercY, alturaTerrarium, nivelRelevo,
   planoDeTiles, NIVEL_MAX, TILE_PX, LAT_MERC, TILES_MAX,
+  tilesMaxDa, TEXELS_MAX, TEXEL_POR_PIXEL, TEXEL_POR_EIXO,
 } from "../src/tiles.ts";
+import { calotaVisivel } from "../src/calota.ts";
+import { BASE_FONTE, BASE_TETO_TEXELS, BASE_TETO_VIVOS } from "../src/mapaBase.ts";
+
+/** A fonte da base como ela era: 256 px e o orcamento em contagem de tiles. */
+const BASE_ANTES = { tilePx: 256, nivelMax: 13 };
+/** As altitudes da sonda de 14/10/2026, em raios do globo. */
+const ALTITUDES = [0.3, 0.2, 0.15, 0.1, 0.07, 0.05, 0.035, 0.025, 0.018, 0.012, 0.008, 0.006, 0.004, 0.003];
+
+/** O que a piramide da base faria nesta altitude, nesta janela. */
+function vistaDaBase(alt, larguraPx, aspecto, dpr, fonte) {
+  const v = calotaVisivel(-23.55, -46.63, alt, 50, aspecto);
+  const casado = nivelPara(v.larguraGraus, larguraPx, dpr, fonte);
+  const p = planoDeTiles(v.lngOeste, v.latSul, v.lngLeste, v.latNorte,
+    v.larguraGraus, larguraPx, dpr, fonte);
+  return { casado, z: p.z, tiles: p.lista.length };
+}
 import * as srv from "../server/tiles.js";
 
 let n = 0, mal = 0;
@@ -274,6 +291,189 @@ ok("o plano cobre a janela mesmo depois de baixar o nivel", () => {
 ok("o relevo e mais contido que a imagem", () => {
   for (const graus of [90, 20, 5]) {
     assert.ok(nivelRelevo(graus, 1920) <= nivelPara(graus, 1920, 2));
+  }
+});
+
+console.log("\norcamento em texeis");
+
+// O ORCAMENTO E EM TEXEIS, NAO EM TILES. (14/10/2026)
+//
+// O relato foi "a qualidade do mapa nao melhora quando eu aproximo". A causa
+// era TILES_MAX contar TILES: 40 tiles de 512 px (o GIBS) sao 10,5 milhoes de
+// texeis, e 40 tiles de 256 px (o mapa de base) sao 2,6 milhoes -- um quarto
+// do mesmo orcamento. A base nunca podia ficar nitida.
+
+ok("sem teto de texeis, o orcamento e o de sempre", () => {
+  // Quem paga por requisicao (GIBS) ou por byte (estradas, areas) nao muda.
+  assert.equal(tilesMaxDa({}, 1920, 1080, 2), TILES_MAX);
+  assert.equal(tilesMaxDa({ tilePx: 256 }, 1920, 1080, 2), TILES_MAX);
+  assert.equal(tilesMaxDa({ tilePx: 512, nivelMax: 13 }, 1440, 900, 1), TILES_MAX);
+});
+
+ok("o orcamento nunca fica abaixo do de sempre", () => {
+  // Piorar e o unico resultado proibido. Numa janela pequena a conta da janela
+  // da menos que 40 tiles, e o piso impede isso -- o piso e 40 tiles DESTA
+  // fonte, nao os texeis do GIBS, senao um tile de 256 px manteria 160 tiles
+  // vivos numa janela de 800 px.
+  for (const tilePx of [256, 512]) {
+    const f = { tilePx, tetoTexels: BASE_TETO_TEXELS };
+    for (const [w, h, dpr] of [[320, 200, 1], [1, 1, 1], [800, 600, 1], [1440, 900, 1], [1920, 1080, 2]]) {
+      const n = tilesMaxDa(f, w, h, dpr);
+      assert.ok(n >= TILES_MAX, `${tilePx}px, ${w}x${h} dpr ${dpr} -> ${n}`);
+    }
+  }
+  // E o nao-numero nao derruba a conta.
+  assert.ok(tilesMaxDa({ tilePx: 256, tetoTexels: 12e6 }, NaN, NaN, NaN) >= TILES_MAX);
+});
+
+// A BORDA, que foi o primeiro erro desta conta. (14/10/2026)
+//
+// Multiplicar os pixels da janela pela sobre-amostragem orca os tiles CHEIOS e
+// esquece que a grade nao se alinha com a vista: sobra meio tile em cada lado.
+// Sem o termo de borda, a conta dava 40 tiles numa vista que pedia 45, e a
+// mudanca nao mudava nada no caso medido -- o teste abaixo ("o nivel casado")
+// passou a falhar e foi assim que o furo apareceu.
+ok("o orcamento paga o ladrilho parcial das quatro bordas", () => {
+  const f = { tilePx: 256, tetoTexels: 1e12 };   // teto alto: isola a conta da janela
+  const w = 1440, h = 742, dpr = 1;
+  const wt = w * dpr * TEXEL_POR_EIXO / 256, ht = h * dpr * TEXEL_POR_EIXO / 256;
+  const cheios = wt * ht;
+  const comBorda = tilesMaxDa(f, w, h, dpr);
+  // Exato, e nao um fator escolhido: (wt+1)(ht+1) = wt*ht + wt + ht + 1.
+  assert.equal(comBorda, Math.round(cheios + wt + ht + 1),
+    `${comBorda} contra ${cheios.toFixed(1)} tiles cheios mais a borda`);
+  assert.ok(comBorda > cheios * 1.3, "a borda deveria pesar nesta janela");
+  // A borda pesa MENOS quanto maior a janela: e um perimetro contra uma area.
+  const peso = (W, H) => tilesMaxDa(f, W, H, 1) / ((W * TEXEL_POR_EIXO / 256) * (H * TEXEL_POR_EIXO / 256));
+  assert.ok(peso(3840, 2160) < peso(1440, 742), "a borda deveria diluir");
+});
+
+ok("o mesmo orcamento de texeis vale o mesmo em qualquer tamanho de tile", () => {
+  // A invariante que faltava: dobrar o lado do tile divide a contagem por
+  // quatro, e o total de texeis fica igual.
+  const f256 = { tilePx: 256, tetoTexels: BASE_TETO_TEXELS };
+  const f512 = { tilePx: 512, tetoTexels: BASE_TETO_TEXELS };
+  const a = tilesMaxDa(f256, 1920, 1080, 2) * 256 * 256;
+  const b = tilesMaxDa(f512, 1920, 1080, 2) * 512 * 512;
+  assert.ok(Math.abs(a - b) / a < 0.02, `${a} contra ${b} texeis`);
+});
+
+ok("o teto da fonte limita a janela, e a janela limita o teto", () => {
+  const f = { tilePx: 256, tetoTexels: BASE_TETO_TEXELS };
+  // Janela enorme: manda o teto da fonte.
+  const grande = tilesMaxDa(f, 3840, 2160, 2) * 256 * 256;
+  assert.ok(grande <= BASE_TETO_TEXELS * 1.01, `${grande} passou do teto`);
+  // Janela media: manda a janela, e ela e menor que o teto.
+  const media = tilesMaxDa(f, 1440, 900, 1) * 256 * 256;
+  assert.ok(media < BASE_TETO_TEXELS, "a janela media deveria caber no teto");
+  assert.ok(media >= 1440 * 900 * TEXEL_POR_PIXEL * 0.95, `${media} abaixo da janela`);
+});
+
+// A MEDICAO QUE MOTIVOU A MUDANCA, fixada como teste. (14/10/2026)
+//
+// Sonda no navegador (tools/sonda-zoom-nivel.mjs), janela de 1440 px, voando
+// sobre Sao Paulo: o nivel da base ficou em 7 nas altitudes 0,10 / 0,07 /
+// 0,05 -- duas aproximacoes seguidas sem um pixel de detalhe novo, que foi o
+// relato. Em 0,05 o nivel certo pedia 45 tiles, CINCO acima do teto de 40, e o
+// corte derrubava um nivel INTEIRO para entao usar 15 dos 40 tiles permitidos.
+ok("em toda altitude a base alcanca o nivel casado", () => {
+  for (const alt of ALTITUDES) {
+    const r = vistaDaBase(alt, 1440, 16 / 9, 1, BASE_FONTE);
+    assert.equal(r.z, r.casado, `alt ${alt}: nivel ${r.z}, casado ${r.casado}`);
+  }
+});
+
+ok("as duas altitudes que travavam sao as que mudaram", () => {
+  // Nao basta estar certo agora: o teste tem que mostrar que estava errado
+  // antes, senao ele nao prova nada sobre a mudanca.
+  const travadas = ALTITUDES.filter((alt) => {
+    const antes = vistaDaBase(alt, 1440, 16 / 9, 1, BASE_ANTES);
+    return antes.z < antes.casado;
+  });
+  assert.deepEqual(travadas, [0.2, 0.05], `travavam em ${travadas}`);
+  for (const alt of travadas) {
+    const antes = vistaDaBase(alt, 1440, 16 / 9, 1, BASE_ANTES);
+    const agora = vistaDaBase(alt, 1440, 16 / 9, 1, BASE_FONTE);
+    assert.equal(agora.z, antes.z + 1, `alt ${alt} deveria subir um nivel`);
+    // O desperdicio que denunciava o defeito: 15 tiles usados de 40 possiveis.
+    assert.ok(antes.tiles <= TILES_MAX / 2,
+      `alt ${alt} usava ${antes.tiles} tiles -- nao era o caso do corte`);
+  }
+});
+
+ok("na densidade 2 melhora em toda altitude", () => {
+  // Uma tela de densidade dobrada pede quatro vezes mais texeis, e era onde a
+  // contagem fixa de tiles doia mais: ela perdia DOIS niveis.
+  for (const alt of ALTITUDES) {
+    const antes = vistaDaBase(alt, 1920, 16 / 9, 2, BASE_ANTES);
+    const agora = vistaDaBase(alt, 1920, 16 / 9, 2, BASE_FONTE);
+    assert.ok(agora.z > antes.z, `alt ${alt}: ${agora.z} contra ${antes.z}`);
+  }
+});
+
+ok("a base nunca fica mais grossa do que ficava", () => {
+  // A promessa da mudanca: nunca pior, em nenhum zoom, em nenhuma janela.
+  for (const alt of ALTITUDES) {
+    for (const [w, asp, dpr] of [[1440, 16 / 9, 1], [1440, 1.6, 1], [1920, 16 / 9, 2],
+      [800, 4 / 3, 1], [3840, 16 / 9, 2]]) {
+      const antes = vistaDaBase(alt, w, asp, dpr, BASE_ANTES);
+      const agora = vistaDaBase(alt, w, asp, dpr, BASE_FONTE);
+      assert.ok(agora.z >= antes.z, `alt ${alt}, ${w}/${asp}/${dpr}: ${agora.z} < ${antes.z}`);
+    }
+  }
+});
+
+ok("o pico de tiles de uma vista cabe no teto de vivos", () => {
+  // O defeito evitado: se uma vista pedisse mais tiles do que a piramide pode
+  // manter vivos, ela despejaria tile que acabou de pedir -- e o nivel ficaria
+  // oscilando. O pico tem que sobrar espaco para o nivel anterior, que
+  // sobrevive durante a troca e vale um quarto da vista.
+  let pico = 0;
+  for (const alt of ALTITUDES) {
+    for (const [w, asp, dpr] of [[1440, 16 / 9, 1], [1920, 16 / 9, 2], [3840, 16 / 9, 2]]) {
+      pico = Math.max(pico, vistaDaBase(alt, w, asp, dpr, BASE_FONTE).tiles);
+    }
+  }
+  assert.ok(pico + Math.ceil(pico / 4) + 2 <= BASE_TETO_VIVOS,
+    `pico de ${pico} tiles contra teto de ${BASE_TETO_VIVOS} vivos`);
+});
+
+ok("os tiles vivos cabem numa vista cheia", () => {
+  // O defeito evitado: teto de vivos menor que o que uma vista pede faz a
+  // piramide despejar tile que ela acabou de pedir.
+  const porVista = BASE_TETO_TEXELS / (256 * 256);
+  assert.ok(BASE_TETO_VIVOS > porVista, `${BASE_TETO_VIVOS} <= ${porVista}`);
+  // E nao e esbanjamento: o nivel anterior sobrevive durante a troca e vale um
+  // quarto da vista, entao duas vistas cheias sao teto de sobra.
+  assert.ok(BASE_TETO_VIVOS < porVista * 2);
+});
+
+ok("o orcamento de sempre continua sendo 40 tiles de 512 px", () => {
+  assert.equal(TEXELS_MAX, TILES_MAX * TILE_PX * TILE_PX);
+  assert.ok(Math.abs(TEXEL_POR_PIXEL - (2 / 1.3) ** 2) < 1e-12);
+});
+
+console.log("\nos degraus de reserva (arrasto)");
+
+ok("a reserva são os níveis z-3 e z-6, e nunca o 0", () => {
+  const ts = tilesDeReserva(-43.5, -23.3, -43.0, -22.9, 13);
+  assert.deepEqual([...new Set(ts.map((t) => t.z))].sort((a, b) => a - b), [7, 10]);
+  assert.deepEqual(tilesDeReserva(-43.5, -23.3, -43.0, -22.9, 5).map((t) => t.z), [2]);
+  assert.equal(tilesDeReserva(-43.5, -23.3, -43.0, -22.9, 3).length, 0);
+  assert.deepEqual([...DEGRAUS_DA_RESERVA], [3, 6]);
+});
+
+ok("a reserva cobre a vista inteira, com poucos tiles", () => {
+  // Uma vista real: 0,5 grau numa tela de 1.500 px, no nível que o plano
+  // escolhe para ela.
+  const caixa = [-43.5, -23.3, -43.0, -22.9];
+  const { z, lista } = planoDeTiles(...caixa, 0.5, 1500, 1);
+  for (const d of DEGRAUS_DA_RESERVA) {
+    const nivel = tilesDeReserva(...caixa, z).filter((t) => t.z === z - d);
+    assert.ok(nivel.length * 4 <= lista.length || nivel.length <= 4, `degrau ${d}: ${nivel.length} tiles contra ${lista.length} da vista`);
+    const o = Math.min(...nivel.map((t) => t.oeste)), l = Math.max(...nivel.map((t) => t.leste));
+    const s = Math.min(...nivel.map((t) => t.sul)), n = Math.max(...nivel.map((t) => t.norte));
+    assert.ok(o <= caixa[0] && l >= caixa[2] && s <= caixa[1] && n >= caixa[3], `degrau ${d} não cobre a vista`);
   }
 });
 

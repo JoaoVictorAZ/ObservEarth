@@ -11,6 +11,7 @@ export const RunSelector: React.FC = () => {
         CICLO / RUN
       </span>
       <select
+        aria-label="Ciclo do modelo"
         style={{
           background: "#121720",
           border: "1px solid #2b3642",

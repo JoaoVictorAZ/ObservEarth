@@ -209,6 +209,29 @@ export function legendOf(spec) {
   return spec.legendAt.map(([v, rotulo]) => [hex(corDe(spec.stops, v)), rotulo]);
 }
 
+/**
+ * A COR DE UM VALOR, numa regra só. (15/10/2026)
+ *
+ * Era o miolo de renderFieldPNG; saiu daqui porque os TILES do campo
+ * (server/campoTiles.js) pintam o mesmo valor, e duas cópias desta conta
+ * divergiriam na primeira mudança de rampa. Escreve RGBA em `rgba[o..o+3]` e
+ * devolve se o pixel tem dado.
+ */
+export function pintarValor(spec, v, rgba, o) {
+  if (!Number.isFinite(v) || v < spec.floor) {
+    rgba[o] = 0; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 0;
+    return false;
+  }
+  const passo = spec.render === "faixas";
+  const [r, g, b] = passo ? stepColor(spec.stops, v) : rampColor(spec.stops, v);
+  const a = passo ? stepAlpha(spec.stops, spec.alpha, v) : spec.alpha(v);
+  rgba[o] = r;
+  rgba[o + 1] = g;
+  rgba[o + 2] = b;
+  rgba[o + 3] = Math.round(255 * Math.max(0, Math.min(1, a)));
+  return true;
+}
+
 export function renderFieldPNG(spec, values, ni, nj, text = {}) {
   const rgba = new Uint8Array(ni * nj * 4);
   let cobertos = 0;
@@ -217,25 +240,7 @@ export function renderFieldPNG(spec, values, ni, nj, text = {}) {
 
   for (let i = 0; i < ni * nj; i++) {
     const v = values[i];
-    const o = i * 4;
-
-    if (!Number.isFinite(v) || v < spec.floor) {
-      rgba[o + 3] = 0;
-      continue;
-    }
-
-    const passo = spec.render === "faixas";
-    const [r, g, b] = passo
-      ? stepColor(spec.stops, v)
-      : rampColor(spec.stops, v);
-    const a = passo
-      ? stepAlpha(spec.stops, spec.alpha, v)
-      : spec.alpha(v);
-
-    rgba[o] = r;
-    rgba[o + 1] = g;
-    rgba[o + 2] = b;
-    rgba[o + 3] = Math.round(255 * Math.max(0, Math.min(1, a)));
+    if (!pintarValor(spec, v, rgba, i * 4)) continue;
     cobertos++;
     if (v < min) min = v;
     if (v > max) max = v;
@@ -327,9 +332,14 @@ export async function extrairValores(fetchImpl, id, dateStr, hour, now = new Dat
   };
 }
 
-export async function buildField(fetchImpl, id, dateStr, hour, now = new Date()) {
+/**
+ * `obter` é de onde vêm os valores. O servidor passa a grade COMPARTILHADA de
+ * server/campoTiles.js, e assim o PNG global e os tiles do mesmo campo e hora
+ * fazem UMA ida ao GFS, e não duas.
+ */
+export async function buildField(fetchImpl, id, dateStr, hour, now = new Date(), obter = extrairValores) {
   const { spec, values, ni, nj, source, cycle, fhr, bytes, packing } =
-    await extrairValores(fetchImpl, id, dateStr, hour, now);
+    await obter(fetchImpl, id, dateStr, hour, now);
 
   const { png, coveredPct, min, max } = renderFieldPNG(spec, values, ni, nj, {
     Source: source,

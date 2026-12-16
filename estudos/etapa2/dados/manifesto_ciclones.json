@@ -1,0 +1,23 @@
+{
+  "url": "https://www.ncei.noaa.gov/data/international-best-track-archive-for-climate-stewardship-ibtracs/v04r01/access/csv/ibtracs.NA.list.v04r01.csv",
+  "doi": "10.25921/82ty-9e16",
+  "obtido_em_utc": "2026-12-16T02:59:30.039202+00:00",
+  "origem_sha256": "9a859f31c619fe5a089c947754f998a6f4e6d7ba59c4949de7495f93e4f45fb9",
+  "arquivo": "ibtracs_na_2015_2024.csv",
+  "linhas": 11362,
+  "sha256": "0fbf2bf871863637d542644505c9ba01c7509206d2b5ed8b75b484ff8c3af2de",
+  "campos": [
+    "SID",
+    "SEASON",
+    "NAME",
+    "ISO_TIME",
+    "LAT",
+    "LON",
+    "NATURE",
+    "TRACK_TYPE",
+    "WMO_WIND",
+    "WMO_AGENCY",
+    "USA_WIND"
+  ],
+  "filtro": "SEASON 2015\u20132024; TRACK_TYPE main; bacia NA"
+}

@@ -1,0 +1,23 @@
+[
+  {
+    "arquivo": "usgs_m5_jan2024.csv",
+    "url": "https://earthquake.usgs.gov/fdsnws/event/1/query?format=csv&starttime=2024-01-01&endtime=2024-02-01&minmagnitude=5&orderby=time-asc",
+    "bytes": 25178,
+    "sha256": "77c01d9007ad82b36d7ee7fd3d23082630f3fe487bb97ad0ca6f67a7aeb92cf8",
+    "obtido_em_utc": "2026-12-16T02:44:55.304390+00:00"
+  },
+  {
+    "arquivo": "noaa_oni.txt",
+    "url": "https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt",
+    "bytes": 23075,
+    "sha256": "437ecb9a1775e8954a4cb88abbf52d6f436077b0e3799c637228d364768c14e8",
+    "obtido_em_utc": "2026-12-16T02:44:56.694101+00:00"
+  },
+  {
+    "arquivo": "ibtracs_sa_v04r01.csv",
+    "url": "https://www.ncei.noaa.gov/data/international-best-track-archive-for-climate-stewardship-ibtracs/v04r01/access/csv/ibtracs.SA.list.v04r01.csv",
+    "bytes": 56442,
+    "sha256": "34ba989f7051026707d2df9ca59070b1d4a2b5acf22f8f24a489fd2dd9ffd081",
+    "obtido_em_utc": "2026-12-16T02:45:36.316959+00:00"
+  }
+]

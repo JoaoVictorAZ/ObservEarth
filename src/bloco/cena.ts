@@ -64,7 +64,11 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type CampoEscalar, medido } from "../malha/campo.ts";
-import { corDaRampa, corDoValor, sRGBparaLinear, type Parada, type ModoRampa } from "../malha/rampa.ts";
+import { materialDoCampo, geometriaDoCampo, type EscalaCampo } from "./campoShader.ts";
+import { type Parada } from "../malha/rampa.ts";
+// `export { ... } from` reexporta sem trazer o nome para este escopo — por
+// isso HIPSO também é importado.
+import { calcularEstilo, texelsDaRampa, TEXELS_DA_RAMPA, HIPSO } from "./estilo.ts";
 import {
   type RelevoPronto,
   latDaLinhaDoBloco, lngDaColunaDoBloco, tamanhoKm,
@@ -75,122 +79,26 @@ import {
   type MalhaBruta,
 } from "./geometria.ts";
 import { tomarRenderizador, devolverRenderizador } from "./renderizador.ts";
+import { inscreverSuperficie, deveDesenhar, contarQuadro } from "../render/quadro.ts";
+import { terrainMetrics, TERRAIN_CONFIG } from "../diagnostics/terrainMetrics.ts";
+import { TerrainGpuTimer, observeTerrainPage } from "../diagnostics/terrainBrowser.ts";
+import { glslCoresDasCamadas, INDICE_DA_CAMADA, type Camada } from "../terrain/analysis/atlas.ts";
 
 /**
- * RAMPA HIPSOMÉTRICA — a convenção cartográfica, não uma paleta inventada.
- *
- * Azul de profundidade abaixo do zero, verde de planície logo acima, ocre de
- * planalto, marrom de montanha, branco de neve permanente. É a mesma leitura
- * de qualquer atlas físico, e por isso não precisa de legenda para funcionar.
- *
- * O salto no zero é DELIBERADO e brusco: −1 m e +1 m são lados opostos da
- * linha d'água, e suavizar ali apagaria a costa, que é a feição mais
- * importante de um bloco costeiro.
+ * As cores das camadas de análise, as MESMAS do caminho por tiles. (passo 1)
+ * Geradas por concatenação em atlas.ts -- sem template literal, sem crase.
  */
-const HIPSO: Parada[] = [
-  [-8000, [8, 20, 48]],
-  [-3000, [16, 46, 92]],
-  [-600, [30, 84, 140]],
-  [-60, [70, 132, 180]],
-  [-1, [140, 190, 214]],
-  [0, [92, 138, 84]],
-  [200, [126, 158, 88]],
-  [700, [186, 176, 98]],
-  [1600, [166, 130, 78]],
-  [2800, [140, 106, 84]],
-  [4200, [186, 178, 172]],
-  [6000, [246, 248, 250]],
-];
+const GLSL_CORES = glslCoresDasCamadas();
+import { geometryBytes, observeUploads } from "../diagnostics/terrainResources.ts";
+import { gpuResources, type GPUAsset, type GPUResourceManager } from '../terrain/resources/gpu.ts';
+import { cpuResources } from '../terrain/resources/memory.ts';
+import { LatestOperation } from '../terrain/pipeline/latest.ts';
+import type { Lease } from '../terrain/pipeline/scheduler.ts';
 
-/** As duas metades da rampa, separadas no zero — ver `rampaDoRecorte`. */
-const MAR = HIPSO.filter(([v]) => v < 0);
-const TERRA = HIPSO.filter(([v]) => v >= 0);
-
-/**
- * A RAMPA ESTICADA PARA O RECORTE, E POR QUE ISSO NÃO É TRAPAÇA.
- *
- * -----------------------------------------------------------------------------
- * O QUE ESTAVA ERRADO
- * -----------------------------------------------------------------------------
- * `HIPSO` é uma rampa ABSOLUTA: de −8.000 a +6.000 m, como um atlas. Ela tem a
- * virtude de ser comparável entre lugares — o mesmo verde significa a mesma
- * altitude em qualquer bloco.
- *
- * E tem um defeito que aparece assim que o recorte é estreito. Medido em
- * 16/09/2026, bloco de 500 km em 13,6°S / 175,7°L: altitudes de −4.695 a 165 m,
- * quase tudo entre −4.000 e −4.700. Nessa faixa a rampa absoluta interpola
- * entre [8,20,48] e [16,46,92] — dois azuis quase idênticos e quase pretos.
- *
- * **Setenta por cento da paleta não era usada, e os 30% usados eram o trecho de
- * menor contraste que ela tem.** O fundo do mar aparecia como uma mancha azul
- * uniforme, e a pessoa concluía, corretamente para o que estava vendo, que "não
- * há diversificação no relevo".
- *
- * -----------------------------------------------------------------------------
- * O QUE MUDA, E O QUE NÃO PODE MUDAR
- * -----------------------------------------------------------------------------
- * A rampa passa a ser esticada sobre a faixa REAL do recorte. Mas o zero
- * continua no zero: a metade submarina é reescalada dentro de [mínimo, 0] e a
- * emersa dentro de [0, máximo], **cada uma por conta própria**.
- *
- * Isso preserva a única coisa que a rampa afirma e que não pode ser negociada:
- * **onde a água começa**. Esticar as duas metades juntas moveria a linha d'água
- * para o meio da faixa de valores, e um bloco sem nenhuma terra exposta
- * ganharia verde de planície no ponto mais raso — inventando uma costa.
- *
- * -----------------------------------------------------------------------------
- * O PREÇO, QUE É DECLARADO
- * -----------------------------------------------------------------------------
- * Cor deixa de ser comparável ENTRE blocos. O mesmo azul significa −4.600 m
- * num recorte oceânico e −80 m num recorte costeiro.
- *
- * Isso é aceitável aqui, e não seria no globo, porque o bloco é um instrumento
- * LOCAL: ele existe para responder "como é a coluna sobre ESTE lugar". Mas
- * precisa estar dito na tela, e está — o painel declara a faixa que a rampa
- * cobre, e as paredes continuam com estratos em metros absolutos, que é a
- * referência que não se move.
- */
-export function rampaDoRecorte(minimoM: number, maximoM: number): Parada[] {
-  const lo = Number.isFinite(minimoM) ? minimoM : -8000;
-  const hi = Number.isFinite(maximoM) ? maximoM : 6000;
-  if (!(hi > lo)) return HIPSO;
-
-  /**
-   * Espalha as CORES de `orig` uniformemente sobre `[b0, b1]`.
-   *
-   * UNIFORMEMENTE, e não em proporção às posições originais — e esta foi a
-   * primeira tentativa, que não resolveu nada.
-   *
-   * As paradas de `MAR` estão concentradas perto do zero: −8000, −3000, −600,
-   * −60, −1. É a distribuição certa para um atlas, onde a plataforma
-   * continental merece mais cores que a planície abissal. Reescalar as posições
-   * proporcionalmente **preserva essa concentração**: num bloco de −4.695 a 0,
-   * a parada de −3000 cai em −1.761, e os dois azuis mais escuros continuam
-   * cobrindo 63% da faixa. O fundo seguia sendo uma mancha preta.
-   *
-   * Espalhar por igual descarta a posição original e fica só com a SEQUÊNCIA de
-   * cores. É o que garante que a paleta inteira apareça, que era o objetivo.
-   */
-  const espalhar = (orig: Parada[], b0: number, b1: number): Parada[] => {
-    if (!(b1 > b0) || orig.length === 0) return [];
-    if (orig.length === 1) return [[b0, orig[0][1]] as Parada];
-    return orig.map(([, c], i) =>
-      [b0 + (i / (orig.length - 1)) * (b1 - b0), c] as Parada);
-  };
-
-  const saida: Parada[] = [];
-
-  if (lo < 0) {
-    // O fundo do bloco ocupa toda a metade submarina da paleta.
-    saida.push(...espalhar(MAR, lo, Math.min(0, hi)));
-  }
-  if (hi > 0) {
-    saida.push(...espalhar(TERRA, Math.max(0, lo), hi));
-  }
-  // Um bloco INTEIRAMENTE submerso não ganha verde nenhum, e um inteiramente
-  // emerso não ganha azul. É o que mantém a linha d'água honesta.
-  return saida.length >= 2 ? saida : HIPSO;
-}
+// A rampa hipsométrica e o esticamento por recorte mudaram para
+// `src/bloco/estilo.ts`: são aritmética pura, e ali podem ser testados sem
+// navegador. Reexportados porque `test/bloco-rampa.mjs` e o painel os usam.
+export { HIPSO, rampaDoRecorte } from './estilo.ts';
 
 /**
  * AS DUAS CONVENÇÕES DE COR QUE CONVIVIAM NESTE PROJETO, E A QUE ESTAVA ERRADA.
@@ -227,14 +135,40 @@ const PARA_LINEAR = /* glsl */ `
   }
 `;
 
+/**
+ * O EXAGERO APLICADO NO VÉRTICE — E5.2.
+ *
+ * A malha chega com `y = altitude/1000`, sem exagero nenhum. Multiplicar aqui
+ * significa que mexer no controle custa **um uniform**, e não um turno de
+ * worker com decode, reamostragem, estatística, malha e upload.
+ *
+ * A NORMAL NÃO PODE SER MULTIPLICADA JUNTO, e este é o ponto delicado.
+ * Escalar as posições por `diag(1, k, 1)` transforma as normais pela inversa
+ * transposta — `diag(1, 1/k, 1)`. Multiplicar a normal por `k` inclinaria a
+ * iluminação para o lado errado, e o erro cresceria com o exagero: a encosta
+ * ficaria mais clara quanto mais esticada, que é o oposto do que o olho espera.
+ *
+ * Com a divisão, o sombreado continua exato em qualquer exagero e a malha
+ * guardada na GPU serve a todos eles.
+ */
+const EXAGERO_GLSL = /* glsl */ `
+  uniform float uExagero;
+  vec3 exagerar(vec3 p) { return vec3(p.x, p.y * uExagero, p.z); }
+  vec3 normalExagerada(vec3 n) { return normalize(vec3(n.x, n.y / uExagero, n.z)); }
+`;
+
 const TERRENO_VERT = /* glsl */ `
   varying vec3 vN;
   varying float vAlt;
+  varying vec2 vUV;             // posicao na grade do recorte, 0..1, v = 0 no norte
   attribute float alt;          // altitude em METROS, para a parede e os estratos
+  uniform vec4 uCaixa;          // xMin, zMin, 1/largura, 1/altura -- em km de cena
+${EXAGERO_GLSL}
   void main() {
-    vN = normalize(normalMatrix * normal);
+    vN = normalize(normalMatrix * normalExagerada(normal));
     vAlt = alt;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vUV = vec2((position.x - uCaixa.x) * uCaixa.z, (position.z - uCaixa.y) * uCaixa.w);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(exagerar(position), 1.0);
   }
 `;
 
@@ -263,7 +197,15 @@ const TERRENO_FRAG = /* glsl */ `
   uniform float uCurvas;       // 0 desliga
   uniform float uBaixo;        // altitude do piso do bloco, em metros
   uniform float uAlto;         // altitude do topo do terreno, em metros
+  uniform float uCamada;       // 0 elevacao, 1 declividade, 2 orientacao, 3 sombreamento
+  uniform sampler2D uAnalise;  // RG8: declividade e rumo, na grade do recorte
+  uniform float uTemAnalise;
+  uniform vec2 uTam;           // nx, ny da grade
+  uniform float uSolAz;
+  uniform float uSolEl;
+  varying vec2 vUV;
 ${PARA_LINEAR}
+${GLSL_CORES}
   void main() {
     // A FACE DE BAIXO É ROCHA, E NÃO UM BURACO.
     //
@@ -327,6 +269,26 @@ ${PARA_LINEAR}
     // iluminar aqui e' correto. A volta para sRGB e' do chunk no fim.
     vec3 cor = base * (amb + 0.72 * d);
 
+    // CAMADAS DE ANALISE NO RECORTE PADRAO (passo 1).
+    //
+    // A textura tem uma celula por VERTICE da grade. O ajuste de meia celula
+    // poe o centro de cada texel exatamente sobre o seu vertice; com NEAREST,
+    // cada fragmento le a celula do vertice mais proximo.
+    //
+    // Sem resultado e LISTRADO, nunca a rampa de elevacao por baixo de um
+    // rotulo de declividade. A luz de estudio entra fraca (30 por cento) em
+    // declividade e orientacao; no sombreamento nao entra, porque ele ja e luz.
+    if (uCamada > 0.5) {
+      vec4 ca = vec4(0.0);
+      if (uTemAnalise > 0.5) {
+        vec2 st = (vUV * (uTam - 1.0) + 0.5) / uTam;
+        ca = corDaAnaliseDoBloco(texture2D(uAnalise, st).rg, uCamada, uSolAz, uSolEl);
+      }
+      if (ca.a < 0.5) cor = corSemResultado(gl_FragCoord.xy);
+      else if (uCamada < 2.5) cor = ca.rgb * mix(1.0, amb + 0.72 * d, 0.3);
+      else cor = ca.rgb;
+    }
+
     // CURVAS DE NIVEL, NO MESMO INTERVALO DOS ESTRATOS DA PAREDE.
     //
     // Nao sao enfeite: sao o que amarra a superficie a' escala. A parede diz
@@ -347,7 +309,9 @@ ${PARA_LINEAR}
       // A ESPESSURA TEM UM PISO. O larg sozinho produz uma linha de
       // sub-pixel quando a encosta e' suave, e sub-pixel nao e' visivel: e' um
       // clareamento de alguns por cento que o sombreado engole.
-      float esp = max(larg * 1.2, 0.035);
+      // Nas camadas de analise, so em pixels: o piso em altitude vira MANCHA
+      // em terreno quase plano junto de uma cota -- medido nas capturas da E7.
+      float esp = max(larg * 1.2, uCamada > 0.5 ? 1e-6 : 0.035);
       float linha = (1.0 - smoothstep(0.0, esp, min(f, 1.0 - f)))
                   * (1.0 - smoothstep(0.22, 0.48, larg));
       // Escurece em vez de clarear: o traco lido como sombra nao compete com a
@@ -363,7 +327,7 @@ ${PARA_LINEAR}
       // facil de somar de cabeca.
       float fm = fract(vAlt / (uPasso * 5.0));
       float largm = fwidth(vAlt / (uPasso * 5.0));
-      float espm = max(largm * 1.6, 0.012);
+      float espm = max(largm * 1.6, uCamada > 0.5 ? 1e-6 : 0.012);
       float mestra = (1.0 - smoothstep(0.0, espm, min(fm, 1.0 - fm)))
                    * (1.0 - smoothstep(0.22, 0.48, largm));
       cor = mix(cor, cor * 0.12, mestra * 0.95);
@@ -385,7 +349,7 @@ ${PARA_LINEAR}
     // a costa e' a feicao mais informativa que existe, e ela esta no MEIO da
     // superficie -- onde nenhuma parede alcanca.
     float dz = abs(vAlt);
-    float costa = 1.0 - smoothstep(0.0, fwidth(vAlt) * 2.0 + 6.0, dz);
+    float costa = 1.0 - smoothstep(0.0, fwidth(vAlt) * 2.0 + (uCamada > 0.5 ? 1e-3 : 6.0), dz);
     cor = mix(cor, paraLinear(vec3(0.42, 0.78, 0.94)), costa * 0.8);
 
     gl_FragColor = vec4(cor, uOpacidade);
@@ -396,9 +360,14 @@ ${PARA_LINEAR}
 const PAREDE_VERT = /* glsl */ `
   varying float vAlt;
   attribute float alt;
+${EXAGERO_GLSL}
   void main() {
     vAlt = alt;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // A parede nao tem normal -- e' cor chapada por altitude -- entao aqui so'
+    // a posicao precisa do exagero. E ela e' exata: cada vertice da saia,
+    // inclusive os do piso, tem alt em metros, e y = alt/1000 * k vale para
+    // todos sem excecao. Ver a nota de E5.2 em EXAGERO_GLSL.
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(exagerar(position), 1.0);
   }
 `;
 
@@ -477,11 +446,16 @@ const AGUA_VERT = /* glsl */ `
   varying float vSup;
   attribute float prof;        // coluna d'agua acima deste vertice, em metros
   attribute float superficie;  // 1 = topo no zero, 0 = secao na parede
+${EXAGERO_GLSL}
   void main() {
     vProf = prof;
     vSup = superficie;
-    vP = (modelViewMatrix * vec4(position, 1.0)).xyz;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // O TOPO FICA NO ZERO EM QUALQUER EXAGERO, de graca: y = 0 multiplicado
+    // por k continua zero. So' a secao, que desce ate' o fundo, e' esticada --
+    // e e' assim que a coluna d'agua continua batendo com o relevo que ela cobre.
+    vec3 p = exagerar(position);
+    vP = (modelViewMatrix * vec4(p, 1.0)).xyz;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
   }
 `;
 
@@ -528,63 +502,9 @@ ${PARA_LINEAR}
   }
 `;
 
-const CAMPO_VERT = /* glsl */ `
-  varying vec3 vCor;
-  varying vec3 vN;
-  varying float vT;           // valor normalizado 0..1, para as isolinhas
-  attribute float t;
-  void main() {
-    vCor = color;
-    vT = t;
-    vN = normalize(normalMatrix * normal);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-  }
-`;
-
-const CAMPO_FRAG = /* glsl */ `
-  precision highp float;
-  varying vec3 vCor;
-  varying vec3 vN;
-  varying float vT;
-  uniform float uOpacidade;
-  uniform float uIsolinhas;    // quantas isolinhas; 0 desliga
-  void main() {
-    vec3 luz = normalize(vec3(-0.55, 0.78, 0.30));
-    float d = max(dot(normalize(vN), luz), 0.0);
-    // A malha do campo é translúcida e vista dos dois lados: o piso de luz é
-    // mais alto que o do terreno para ela não sumir vista por baixo.
-    vec3 cor = vCor * (0.58 + 0.5 * d);
-    float a = uOpacidade;
-
-    // ISOLINHAS DO VALOR -- o equivalente da curva de nivel, para o campo.
-    //
-    // Sao o que transforma a superficie de uma laje colorida num INSTRUMENTO:
-    // a densidade delas e' o gradiente. Onde as linhas se apertam, a grandeza
-    // muda depressa naquele trecho do recorte -- e e' essa leitura, e nao a
-    // cor, que responde "o que esta' acontecendo aqui".
-    //
-    // Mesma tecnica da curva de nivel do terreno, e de proposito: quem aprendeu
-    // a ler uma ja sabe ler a outra.
-    if (uIsolinhas > 0.5) {
-      float f = fract(vT * uIsolinhas);
-      float larg = fwidth(vT * uIsolinhas);
-      float linha = (1.0 - smoothstep(0.0, larg * 1.2, min(f, 1.0 - f)))
-                  * (1.0 - smoothstep(0.20, 0.45, larg));
-      cor = mix(cor, cor * 1.9 + 0.06, linha * 0.65);
-      // A linha e' MENOS transparente que a superficie: ela continua legivel
-      // quando a opacidade e' baixa, que e' quando se quer ver o terreno por
-      // baixo sem perder a leitura do campo.
-      a = mix(a, min(1.0, a + 0.35), linha);
-    }
-
-    gl_FragColor = vec4(cor, a);
-    #include <colorspace_fragment>
-  }
-`;
-
-export interface EscalaCampo {
-  lo: number; hi: number; stops: Parada[]; modo: ModoRampa;
-}
+// A escala do campo mora com a superfície dele (campoShader.ts); reexportada
+// aqui porque o painel e a malha global sempre a importaram deste arquivo.
+export type { EscalaCampo };
 
 export interface EstadoBloco {
   /** altitude mínima e máxima do recorte, em metros */
@@ -601,6 +521,8 @@ export interface EstadoBloco {
   /** a cor cobre p2–p98 em vez de mínimo–máximo */
   percentis: boolean;
   saturadoPct: number;
+  estiloAplicado: number;
+  exageroAplicado: number;
   curvas: boolean;
   /** cor em faixas discretas de altitude */
   faixas: boolean;
@@ -629,12 +551,32 @@ const CORES = {
 };
 
 export class BlocoCena {
+  private readonly geometryOperation = new LatestOperation<Lease<GPUAsset>>(lease => lease.release());
+  private gpu: GPUResourceManager | null = null;
+  private activeGPU: Lease<GPUAsset> | null = null;
+  private releaseTexture?: () => void;
+  // As camadas de análise do recorte padrão (passo 1).
+  private texAnalise: THREE.DataTexture | null = null;
+  private soltarAnalise: (() => void) | null = null;
+  private releaseRelief?: () => void;
+  private reliefGeneration = 0;
+  private displayedDiagnosticId?: number;
+  private readonly restoreManagedResources=()=>{if(!this.descartada&&this.relevo?.pipeline==='worker')this.reconstruir();};
+  private ready: Promise<void> = Promise.resolve();
+  private pendingFrame = false;
+  private preparationError: string | null = null;
+  onPreparation?: (loading: boolean, error: string | null) => void;
   private cena = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
   private renderer: THREE.WebGLRenderer;
   private controles: OrbitControls;
   private raf = 0;
   private descartada = false;
+  private gpuTimer: TerrainGpuTimer | null = null;
+  private stopObserving: (() => void) | null = null;
+  private diagPreviousFrame = 0;
+  private diagResourcesAt = 0;
+  private diagBase: { position: THREE.Vector3; target: THREE.Vector3 } | null = null;
 
   private grupo = new THREE.Group();
   private terreno: THREE.Mesh | null = null;
@@ -653,12 +595,22 @@ export class BlocoCena {
   private campo: CampoEscalar | null = null;
   private escala: EscalaCampo | null = null;
 
+  private baixaDaSuperficie: (() => void) | null = null;
   private exagero = 12;
   private alturaCampoKm = 0;
   private mostrarCampo = true;
   private mostrarParedes = true;
   private estratoM = 500;
-  private pisoY = 0;
+
+  // O PISO É GUARDADO EM METROS, e convertido na hora. (E5.2)
+  //
+  // Era guardado já em unidades de cena (`saia.pisoY`), o que funcionava
+  // enquanto a geometria trazia o exagero embutido. Sem ele, um `pisoY`
+  // congelado colocaria a base da régua e da agulha a 1/exagero da
+  // profundidade certa -- um desalinhamento que cresce com o controle e que
+  // nenhum teste de geometria pegaria, porque a geometria está correta.
+  private pisoM = 0;
+  private get pisoY() { return this.alturaKm(this.pisoM); }
   /** a rampa em vigor — adaptada ao recorte, ou a absoluta do atlas */
   private rampa: Parada[] = HIPSO;
   private adaptarRampa = true;
@@ -671,6 +623,16 @@ export class BlocoCena {
   private multiploCurvas = 1;
   /** o passo de cor em vigor, em metros — pode ser maior que o estrato */
   private passoFaixaM = 0;
+  /**
+   * Quantas vezes o estilo foi aplicado sem reconstruir geometria.
+   *
+   * Sai em `estado` para o laboratório e os testes de navegador poderem provar
+   * a meta da E5.3: uma alteração exclusivamente de cor ou estilo aumenta este
+   * contador e **não** aumenta `terrainRebuilds`.
+   */
+  private estiloAplicado = 0;
+  /** Trocas de exagero atendidas por uniform, sem reconstrução — meta da E5.2. */
+  private exageroAplicado = 0;
   private aguaLigada = true;
   private reguaLigada = true;
   /**
@@ -699,7 +661,7 @@ export class BlocoCena {
     // simplesmente não funciona. O terreno saía de uma cor só, e a causa não
     // aparecia em lugar nenhum: sem erro, sem aviso, sem cor.
     const t = new THREE.DataTexture(
-      new Uint8Array(256 * 4), 256, 1, THREE.RGBAFormat);
+      new Uint8Array(TEXELS_DA_RAMPA * 4), TEXELS_DA_RAMPA, 1, THREE.RGBAFormat);
     t.minFilter = THREE.LinearFilter;
     t.magFilter = THREE.LinearFilter;
     t.needsUpdate = true;
@@ -719,25 +681,71 @@ export class BlocoCena {
    * COR de cada altitude; o que ela não precisa preservar é o desperdício de
    * textura em altitudes que o recorte não tem.
    */
-  private escreverRampa(paradas: Parada[], lo: number, hi: number) {
-    const d = this.texRampa.image.data as Uint8Array;
-    const faixa = hi > lo ? hi - lo : 1;
-    for (let i = 0; i < 256; i++) {
-      const v = lo + (i / 255) * faixa;
-      const [r, g, b] = corDaRampa(paradas, v);
-      // A textura guarda LINEAR: é o espaço em que o shader ilumina. Guardar
-      // sRGB aqui repetiria o erro que escureceu o bloco inteiro ontem.
-      d[i * 4] = Math.round(sRGBparaLinear(r) * 255);
-      d[i * 4 + 1] = Math.round(sRGBparaLinear(g) * 255);
-      d[i * 4 + 2] = Math.round(sRGBparaLinear(b) * 255);
-      d[i * 4 + 3] = 255;
-    }
+  /**
+   * COR, FAIXAS E EQUIDISTÂNCIA SEM RECONSTRUIR NADA.
+   *
+   * Este método escreve 1.024 bytes de textura e seis uniforms. Não cria
+   * geometria, não pede tile, não acorda worker e não aloca buffer de GPU.
+   *
+   * Antes da E5.3, os quatro controles de estilo — rampa adaptativa, faixas de
+   * altitude, percentis e equidistância — entravam na chave que dispara o
+   * pipeline. Mudar a cor de absoluta para adaptada custava decode,
+   * reamostragem, estatística, malha e upload completos, para produzir
+   * exatamente os mesmos vértices com outra tabela de cores.
+   *
+   * A única geometria que o estilo ainda toca é a RÉGUA, e ela depende mesmo:
+   * os traços caem nas altitudes do intervalo, então mudar a equidistância
+   * muda onde eles ficam. São algumas dezenas de segmentos de linha.
+   */
+  private aplicarEstilo() {
+    const r = this.relevo;
+    if (!r || this.descartada) return;
+
+    const e = calcularEstilo(r, {
+      percentis: this.percentis,
+      adaptativa: this.adaptarRampa,
+      faixas: this.faixas,
+      multiploCurvas: this.multiploCurvas,
+    });
+
+    this.rampa = e.rampa;
+    this.estratoM = e.estratoM;
+    this.passoFaixaM = e.passoFaixaM;
+
+    texelsDaRampa(e.rampa, e.lo, e.hi, this.texRampa.image.data as Uint8Array);
     this.texRampa.needsUpdate = true;
-    this.matTerreno.uniforms.uLo.value = lo;
-    this.matTerreno.uniforms.uHi.value = hi;
+
+    this.matTerreno.uniforms.uLo.value = e.lo;
+    this.matTerreno.uniforms.uHi.value = e.hi;
+    this.matTerreno.uniforms.uPasso.value = e.estratoM;
+    this.matTerreno.uniforms.uPassoFaixa.value = e.passoFaixaM;
+    // O MESMO passo na parede: ela e as curvas do terreno têm que ser a mesma
+    // régua, senão contar faixas num lugar e curvas no outro daria alturas
+    // diferentes para o mesmo morro.
+    this.matParede.uniforms.uPasso.value = e.estratoM;
+
+    this.estiloAplicado++;
+    if (this.terreno) this.construirRegua();
   }
 
-  constructor(private caixa: HTMLElement) {
+  /**
+   * CAMPO EXPLÍCITO, e não parameter property.
+   *
+   * `constructor(private caixa: HTMLElement)` é açúcar do TypeScript que gera
+   * a atribuição em tempo de compilação. O modo de remoção de tipos do Node
+   * (`--experimental-strip-types`) apaga anotações sem transformar código, e
+   * por isso REJEITA essa forma.
+   *
+   * O efeito não ficou nesta classe: `test/bloco-rampa.mjs` importa
+   * `rampaDoRecorte` deste arquivo, e o módulo inteiro deixou de carregar. Um
+   * teste de cor de rampa passou a falhar por causa da assinatura de um
+   * construtor de cena — e o registro da migração o classificou como
+   * "limitação do executor", quando bastava não usar o açúcar.
+   */
+  private caixa: HTMLElement;
+
+  constructor(caixa: HTMLElement) {
+    this.caixa = caixa;
     this.cena.background = new THREE.Color(CORES.fundo);
 
     this.camera = new THREE.PerspectiveCamera(42, 1, 0.05, 20000);
@@ -746,6 +754,7 @@ export class BlocoCena {
     // e a mensagem que sobrava — "Cannot read properties of null (reading
     // 'precision')" — não menciona WebGL em lugar nenhum.
     this.renderer = tomarRenderizador(this);
+    this.baixaDaSuperficie = inscreverSuperficie('bloco');
     const canvas = this.renderer.domElement;
     canvas.className = "bloco-canvas";
     caixa.appendChild(canvas);
@@ -766,9 +775,13 @@ export class BlocoCena {
         uPasso: { value: this.estratoM },
         uCurvas: { value: 1 },
         uBaixo: { value: -8000 }, uAlto: { value: 2000 },
+        uExagero: { value: this.exagero },
         uRampa: { value: this.texRampa },
         uLo: { value: -8000 }, uHi: { value: 6000 },
         uPassoFaixa: { value: 0 },
+        uCaixa: { value: new THREE.Vector4(0, 0, 1, 1) },
+        uCamada: { value: 0 }, uAnalise: { value: null }, uTemAnalise: { value: 0 },
+        uTam: { value: new THREE.Vector2(1, 1) }, uSolAz: { value: 315 }, uSolEl: { value: 45 },
       },
       // DoubleSide é o que fecha o sólido — ver a nota em TERRENO_FRAG. Sem
       // isto a vista rasante atravessa a casca.
@@ -779,18 +792,15 @@ export class BlocoCena {
       uniforms: {
         uPasso: { value: this.estratoM }, uOpacidade: { value: 1 },
         uBaixo: { value: -8000 }, uAlto: { value: 2000 },
+        uExagero: { value: this.exagero },
       },
       side: THREE.DoubleSide,
     });
-    this.matCampo = new THREE.ShaderMaterial({
-      vertexShader: CAMPO_VERT, fragmentShader: CAMPO_FRAG,
-      uniforms: { uOpacidade: { value: 0.78 }, uIsolinhas: { value: 12 } },
-      vertexColors: true, transparent: true, side: THREE.DoubleSide,
-      depthWrite: false,
-    });
+    this.matCampo = materialDoCampo();
     this.matAgua = new THREE.ShaderMaterial({
       vertexShader: AGUA_VERT, fragmentShader: AGUA_FRAG,
-      uniforms: { uOpacidade: { value: 0.92 }, uEscalaProf: { value: 30 } },
+      uniforms: { uOpacidade: { value: 0.92 }, uEscalaProf: { value: 30 },
+        uExagero: { value: this.exagero } },
       transparent: true, side: THREE.DoubleSide,
       // `depthWrite: false` é o que deixa a batimetria aparecer POR BAIXO da
       // lâmina. Com escrita de profundidade, o plano do zero apagaria todo o
@@ -800,6 +810,12 @@ export class BlocoCena {
     });
 
     this.cena.add(this.grupo);
+    if(TERRAIN_CONFIG.active==='worker'){this.gpu=gpuResources(this.renderer);this.releaseTexture=this.gpu.retainTexture(this.texRampa);}
+    this.renderer.domElement.addEventListener('webglcontextrestored',this.restoreManagedResources);
+    if (terrainMetrics.enabled) {
+      this.gpuTimer = new TerrainGpuTimer(this.renderer.getContext() as WebGL2RenderingContext);
+      this.stopObserving = observeTerrainPage();
+    }
     this.laco();
   }
 
@@ -807,17 +823,79 @@ export class BlocoCena {
 
   private alturaKm(metros: number) { return kmDeMetros(metros, this.exagero); }
 
-  definirRelevo(relevo: RelevoPronto) {
+  definirRelevo(relevo: RelevoPronto | null) {
     if (this.descartada) return;
+    this.geometryOperation.cancel();
+    const release=relevo?.residency?.retain();this.releaseRelief?.();this.releaseRelief=release;this.reliefGeneration++;
+    const a=this.relevo?.caixa,b=relevo?.caixa;
+    const sameArea=a&&b&&a.latSul===b.latSul&&a.latNorte===b.latNorte&&a.lngOeste===b.lngOeste&&a.lngLeste===b.lngLeste;
+    if(this.relevo!==relevo&&!sameArea)this.limparMalhas();
+    // A análise é DAQUELE relevo; outra grade exige outra análise. Decidido
+    // ANTES de trocar this.relevo -- depois, a comparação é sempre falsa.
+    if (this.relevo !== relevo) this.definirAnalise(null);
     this.relevo = relevo;
+    if (!relevo) { this.onPreparation?.(false, null); return; }
+    {
+      const m = metricaDa(relevo.caixa), u = this.matTerreno.uniforms;
+      (u.uCaixa.value as THREE.Vector4).set(-m.larguraKm / 2, -m.alturaKm / 2, 1 / Math.max(1e-9, m.larguraKm), 1 / Math.max(1e-9, m.alturaKm));
+      (u.uTam.value as THREE.Vector2).set(relevo.campo.nx, relevo.campo.ny);
+    }
     // O passo de estrato acompanha a amplitude: 500 m num bloco alpino é
     // legível, e num bloco de planície seria uma faixa só.
     // O intervalo definitivo é calculado em `reconstruir`, sobre a faixa dos
     // percentis — ver a nota longa lá. Aqui fica só um valor de partida para o
     // caso de alguém ler `estado` antes da primeira reconstrução.
     this.estratoM = estratoPara((relevo.maximo ?? 0) - (relevo.minimo ?? 0));
+    this.pendingFrame = true;
     this.reconstruir();
-    this.enquadrar();
+  }
+
+  /**
+   * TROCA A CAMADA SEM TOCAR EM MALHA NENHUMA. (passo 1)
+   *
+   * Um uniform. Não chama `reconstruir`, não pede relevo, não refaz
+   * geometria -- é a mesma regra da E7.4, agora no recorte padrão, e
+   * `test/bloco-camadas.mjs` lê este corpo para garantir que continue assim.
+   */
+  definirCamada(c: Camada) {
+    if (this.descartada) return;
+    this.matTerreno.uniforms.uCamada.value = INDICE_DA_CAMADA[c];
+  }
+
+  /** Move o sol do sombreamento. Só uniforms: a luz é calculada no shader. */
+  definirSol(azimuteGraus: number, elevacaoGraus = 45) {
+    if (this.descartada) return;
+    const u = this.matTerreno.uniforms;
+    u.uSolAz.value = ((azimuteGraus % 360) + 360) % 360;
+    u.uSolEl.value = Math.max(1, Math.min(90, elevacaoGraus));
+  }
+
+  /**
+   * Entrega a análise do relevo atual: RG8, nx x ny, linha 0 = norte.
+   *
+   * `null` apaga. A textura conta no orçamento de GPU quando o gerente existe
+   * (caminho worker); o maior bloco, 768 x 768, dá 1,18 MB -- dentro da
+   * unidade de upload de 2 MiB da E3.4.
+   */
+  definirAnalise(a: { nx: number; ny: number; dados: Uint8Array } | null) {
+    if (this.descartada) return;
+    const u = this.matTerreno.uniforms;
+    this.soltarAnalise?.(); this.soltarAnalise = null;
+    if (this.texAnalise && !this.gpu) this.texAnalise.dispose();
+    this.texAnalise = null;
+    u.uAnalise.value = null; u.uTemAnalise.value = 0;
+    if (a) {
+      const t = new THREE.DataTexture(a.dados, a.nx, a.ny, THREE.RGFormat, THREE.UnsignedByteType);
+      // NEAREST: interpolar o rumo atravessando 0/360 daria sul no meio de uma
+      // encosta norte, e interpolar o código de "sem resultado" inventaria dado.
+      t.minFilter = THREE.NearestFilter; t.magFilter = THREE.NearestFilter; t.generateMipmaps = false;
+      t.colorSpace = THREE.NoColorSpace;   // é dado codificado, não cor
+      t.unpackAlignment = 1;               // linhas de 2·nx bytes, não múltiplas de 4
+      t.needsUpdate = true;
+      if (this.gpu) this.soltarAnalise = this.gpu.retainTexture(t);
+      this.texAnalise = t;
+      u.uAnalise.value = t; u.uTemAnalise.value = 1;
+    }
   }
 
   definirCampo(campo: CampoEscalar | null, escala: EscalaCampo | null) {
@@ -828,14 +906,63 @@ export class BlocoCena {
   }
 
   private reconstruir() {
+    const r = this.relevo;
+    if (!r || this.descartada) return;
+    if (r.pipeline !== 'worker') { this.aplicarGeometria(); return; }
+    this.preparationError = null; this.onPreparation?.(true, null);
+    // Mudanças no mesmo turno React são condensadas; somente a configuração final inicia trabalho.
+    // A CHAVE SÓ CARREGA O QUE MUDA A GEOMETRIA.
+    //
+    // `percentis`, `adaptarRampa`, `faixas` e `multiploCurvas` saíram daqui na
+    // E5.3: eles decidem cor e intervalo, que vivem em uniforms e numa textura
+    // de 1 KiB. Enquanto estavam na chave, trocar a paleta disparava o pipeline
+    // inteiro para devolver os mesmos vértices.
+    //
+    // `exagero` TAMBÉM saiu, na E5.2: ele passou a ser uniform no vértice, e a
+    // malha é construída em y = altitude/1000. Sobra `limiarMarM`, que decide
+    // quais células viram corpo d'água — e isso é geometria de verdade.
+    const key = `${this.limiarMarM}`;
+    this.ready = this.geometryOperation.run(key, async signal => {
+      const gpu=this.gpu??=gpuResources(this.renderer);
+      const resourceKey=`mesh-v2:${r.resourceKey??`${this.cena.uuid}:${this.reliefGeneration}`}:${this.limiarMarM}`;
+      const hit=gpu.acquire(resourceKey);if(hit)return hit;
+      const { terrainPipeline } = await import('../terrain/pipeline/service.ts');
+      signal.throwIfAborted();
+      const prepared = await terrainPipeline().mesh(r, this.limiarMarM, signal);
+      let lease:Lease<GPUAsset>;
+      try{lease=await gpu.prepare(resourceKey,prepared.value,signal);}finally{prepared.release();}
+      // LatestOperation ignora publicação obsoleta; a reserva precisa ser liberada mesmo nesse caso.
+      if (signal.aborted || this.descartada || this.relevo !== r) { lease.release(); signal.throwIfAborted(); throw new Error('Cena encerrada'); }
+      return lease;
+    }, lease => {
+      try { this.aplicarGeometria(lease); this.onPreparation?.(false, null); }
+      catch(error){this.limparMalhas();lease.release();throw error;}
+    }, error => {
+      this.preparationError = error instanceof Error ? error.message : String(error);
+      this.onPreparation?.(false, this.preparationError);
+    });
+  }
+
+  async aguardarPronto() {
+    await this.ready;
+    if (this.preparationError) throw new Error(this.preparationError);
+  }
+
+  private aplicarGeometria(lease?: Lease<GPUAsset>) {
+    const reconstruirInicio = terrainMetrics.start();
+    terrainMetrics.count('terrainRebuilds');
     this.limparMalhas();
+    this.activeGPU=lease??null;const prepared=lease?.value;
     const r = this.relevo;
     if (!r) return;
+    this.displayedDiagnosticId=r.diagnosticoId;
 
     const { nx, ny } = r.campo;
     // A GEOMETRIA MORA FORA DO MOTOR — ver src/bloco/geometria.ts. Aqui só se
     // pinta o que ela devolve e se entrega à GPU.
-    const bruta = malhaDoTerreno(r.campo, r.caixa, this.exagero, r.minimo ?? 0);
+    const malhaInicio = terrainMetrics.start();
+    const bruta = prepared ? null : malhaDoTerreno(r.campo, r.caixa, r.minimo ?? 0);
+    terrainMetrics.end('terrainMeshMs', malhaInicio);
 
     // A rampa é montada para ESTE recorte, e não a absoluta do atlas. Ver a
     // nota longa em `rampaDoRecorte`: com a absoluta, um bloco oceânico usa 30%
@@ -854,71 +981,31 @@ export class BlocoCena {
     //
     // O que passa dos percentis satura na cor da ponta, que é a leitura certa
     // para um extremo: "mais fundo que o resto", "mais alto que o resto".
-    const rLo = (this.percentis ? r.p2 : r.minimo) ?? r.minimo ?? -8000;
-    const rHi = (this.percentis ? r.p98 : r.maximo) ?? r.maximo ?? 6000;
+    // O estilo é calculado por `src/bloco/estilo.ts` e aplicado por
+    // `aplicarEstilo`, que NÃO toca em geometria. Ver a nota lá.
+    this.aplicarEstilo();
 
-    // O INTERVALO DAS CURVAS SAI DA MESMA FAIXA QUE A COR, e não da amplitude
-    // total. **Era este o motivo de as curvas não aparecerem.**
-    //
-    // `estratoPara` recebia máximo − mínimo. Num recorte de 500 km sobre o Rio
-    // isso dá 5.338 m, que cai na regra dos 1.000 m de intervalo. Só que a
-    // terra emersa ali vai de 0 a ~800: **uma única curva na área inteira**, e
-    // nenhuma curva mestra, que seria a cada 5.000.
-    //
-    // O intervalo era calculado sobre a fossa e o pico e desenhado sobre a
-    // encosta. É o mesmo defeito da cor, mais uma vez, noutra grandeza — e o
-    // sintoma foi idêntico: parecia que o recurso não funcionava.
-    //
-    // `multiploCurvas` deixa a pessoa afinar: cartografia chama isso de
-    // equidistância, e ela é uma escolha, não uma constante.
-    this.estratoM = Math.max(1, estratoPara(rHi - rLo) * this.multiploCurvas);
-    this.matParede.uniforms.uPasso.value = this.estratoM;
-    this.matTerreno.uniforms.uPasso.value = this.estratoM;
-    this.rampa = this.adaptarRampa ? rampaDoRecorte(rLo, rHi) : HIPSO;
-    // A textura cobre a faixa DO BLOCO nos dois casos — ver `escreverRampa`.
-    this.escreverRampa(this.rampa, rLo, rHi);
-
-    // A QUANTIZAÇÃO ACONTECE EM METROS, e não na faixa normalizada.
-    //
-    // Quantizar `t` reparte a faixa da textura em N pedaços iguais, e as bordas
-    // caem onde calhar. Quantizar a ALTITUDE pelo passo de estrato faz cada
-    // borda de cor cair exatamente sobre uma curva de nível — e faz o ZERO ser
-    // uma borda, porque todos os passos (25, 100, 500, 1.000) dividem zero.
-    //
-    // É isso que amarra a cor às outras três leituras em vez de deixá-la
-    // parecida com elas.
-
-    // Teto e PISO de faixas.
-    //
-    // Acima de ~24 elas ficam mais finas que o sombreado e a hipsometria vira
-    // ruído listrado; o passo dobra até caber. Abaixo de ~4 o bloco fica com
-    // duas ou três cores e a cor deixa de medir coisa nenhuma — foi o que
-    // aconteceu num recorte do Rio com estrato de 1.000 m: a amplitude inteira
-    // cabia em cinco faixas, e o sombreado apagava a diferença entre elas.
-    // Nesse caso o passo CAI, e a cor passa a ser mais fina que a curva.
-    let passo = this.estratoM;
-    const amp = rHi - rLo;
-    while (amp / passo > 24) passo *= 2;
-    while (passo > 1 && amp / passo < 8) passo /= 2;
-    this.matTerreno.uniforms.uPassoFaixa.value = this.faixas ? passo : 0;
-    this.passoFaixaM = this.faixas ? passo : 0;
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(bruta.posicao, 3));
+    const geo = prepared?.terrain ?? new THREE.BufferGeometry();
+    if(bruta){geo.setAttribute("position", new THREE.BufferAttribute(bruta.posicao, 3));
     geo.setAttribute("alt", new THREE.BufferAttribute(bruta.altitude, 1));
-    geo.setIndex(new THREE.BufferAttribute(bruta.indice, 1));
-    geo.computeVertexNormals();
-    geo.computeBoundingSphere();
+    geo.setIndex(new THREE.BufferAttribute(bruta.indice, 1));}
+    const normaisInicio = terrainMetrics.start();
+    if (!prepared) geo.computeVertexNormals();
+    terrainMetrics.end('terrainNormalsMs', normaisInicio);
+    if (!prepared) geo.computeBoundingSphere();
 
     this.terreno = new THREE.Mesh(geo, this.matTerreno);
     this.terreno.frustumCulled = false;
     this.grupo.add(this.terreno);
 
-    this.construirParedes(bruta, nx, ny);
-    this.construirAgua(bruta, nx, ny);
+    this.construirParedes(bruta, nx, ny, prepared);
+    this.construirAgua(bruta, nx, ny, prepared);
     this.reconstruirCampo();
     this.construirRegua();
     this.construirAgulha();
+    terrainMetrics.end('sceneRebuildMs', reconstruirInicio);
+    if (terrainMetrics.enabled) { observeUploads(this.grupo); this.medirRecursos(); }
+    if (this.pendingFrame) { this.pendingFrame = false; this.enquadrar(); }
   }
 
   /**
@@ -928,32 +1015,30 @@ export class BlocoCena {
    * não um pedaço de planeta. Com ela o bloco ganha volume — e, mais
    * importante, ganha a superfície onde a escala vertical pode ser lida.
    */
-  private construirParedes(bruta: MalhaBruta, nx: number, ny: number) {
+  private construirParedes(bruta: MalhaBruta | null, nx: number, ny: number, prepared?: GPUAsset) {
     const r = this.relevo;
     if (!r) return;
-    const { largura } = tamanhoKm(r.caixa);
-    const saia = saiaDoBloco(
-      bruta, nx, ny, r.minimo ?? 0, this.exagero, largura, r.maximo ?? 0);
+    const saia = prepared ? null : saiaDoBloco(
+      bruta!, nx, ny, r.minimo ?? 0, r.maximo ?? 0);
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(saia.posicao, 3));
-    geo.setAttribute("alt", new THREE.BufferAttribute(saia.altitude, 1));
-    geo.computeBoundingSphere();
+    const geo = prepared?.walls ?? new THREE.BufferGeometry();
+    if(saia){geo.setAttribute("position", new THREE.BufferAttribute(saia.posicao, 3));
+    geo.setAttribute("alt", new THREE.BufferAttribute(saia.altitude, 1));geo.computeBoundingSphere();}
 
     // A parede aprende a faixa do bloco: o piso e o topo do terreno. Sem isto
     // o gradiente de rocha satura e a parede vira uma cor só.
-    this.matParede.uniforms.uBaixo.value = saia.pisoM;
+    this.matParede.uniforms.uBaixo.value = prepared?.pisoM ?? saia!.pisoM;
     this.matParede.uniforms.uAlto.value = r.maximo ?? 0;
     // O MESMO gradiente na face de baixo do terreno: o interior do morro tem
     // que ser contínuo com a parede que o corta, senão a junção fica visível.
-    this.matTerreno.uniforms.uBaixo.value = saia.pisoM;
+    this.matTerreno.uniforms.uBaixo.value = prepared?.pisoM ?? saia!.pisoM;
     this.matTerreno.uniforms.uAlto.value = r.maximo ?? 0;
 
     this.paredes = new THREE.Mesh(geo, this.matParede);
     this.paredes.frustumCulled = false;
     this.paredes.visible = this.mostrarParedes;
     this.grupo.add(this.paredes);
-    this.pisoY = saia.pisoY;
+    this.pisoM = prepared?.pisoM ?? saia!.pisoM;
   }
 
   /**
@@ -968,7 +1053,7 @@ export class BlocoCena {
    * terreno é mais alto que zero, ele simplesmente atravessa a lâmina e emerge.
    * A costa aparece sozinha, como interseção — que é o que ela é.
    */
-  private construirAgua(bruta: MalhaBruta, nx: number, ny: number) {
+  private construirAgua(bruta: MalhaBruta | null, nx: number, ny: number, prepared?: GPUAsset) {
     if (this.agua) {
       this.grupo.remove(this.agua);
       this.agua.geometry.dispose();
@@ -977,9 +1062,9 @@ export class BlocoCena {
     const r = this.relevo;
     if (!r || (r.minimo ?? 0) >= 0) return;
 
-    const ag = aguaDoBloco(
-      bruta, nx, ny, this.exagero, this.limiarMarM, r.campo.valido);
-    if (ag.triangulos === 0) return;
+    const ag = prepared ? null : aguaDoBloco(
+      bruta!, nx, ny, this.limiarMarM, r.campo.valido);
+    if (prepared ? !prepared.water : !ag?.triangulos) return;
 
     // A ESCALA DE ABSORÇÃO SAI DO RECORTE.
     //
@@ -989,11 +1074,10 @@ export class BlocoCena {
     // onde há dado para mostrar.
     this.matAgua.uniforms.uEscalaProf.value = Math.max(2, -(r.minimo ?? 0) / 3);
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(ag.posicao, 3));
+    const geo = prepared?.water ?? new THREE.BufferGeometry();
+    if(ag){geo.setAttribute("position", new THREE.BufferAttribute(ag.posicao, 3));
     geo.setAttribute("prof", new THREE.BufferAttribute(ag.profundidade, 1));
-    geo.setAttribute("superficie", new THREE.BufferAttribute(ag.superficie, 1));
-    geo.computeBoundingSphere();
+    geo.setAttribute("superficie", new THREE.BufferAttribute(ag.superficie, 1));geo.computeBoundingSphere();}
 
     const malha = new THREE.Mesh(geo, this.matAgua);
     malha.frustumCulled = false;
@@ -1027,78 +1111,17 @@ export class BlocoCena {
       r.maximo ?? 0, this.exagero, largura, this.alturaCampoKm, r.minimo ?? 0);
 
     const { nx, ny } = c;
-    const n = nx * ny;
-    const pos = new Float32Array(n * 3);
-    const cor = new Float32Array(n * 3);
-    const norm = new Float32Array(n);
 
-    // A ESCALA DO CAMPO É A DO RECORTE, E NÃO A DO MUNDO.
-    //
-    // Este é o motivo de a superfície sair PLANA, e é o mesmo defeito da rampa
-    // hipsométrica, noutra grandeza. A escala global de pressão cobre ~100 hPa;
-    // num recorte de 60 km a pressão varia meio hectopascal. Normalizada pela
-    // global, a superfície ocupa 0,5% da espessura da faixa — uma laje.
-    //
-    // Medido em 16/09/2026: MSLP sobre um bloco de 60 km, superfície
-    // visualmente indistinguível de um plano.
-    //
-    // Com a faixa local, a mesma meia unidade ocupa a espessura inteira e a
-    // estrutura aparece. O preço é o mesmo da rampa: a ALTURA deixa de ser
-    // comparável entre blocos, e o painel tem que dizer isso — está dito.
-    let lo = e.lo, hi = e.hi;
-    if (this.campoLocal) {
-      let mn = Infinity, mx = -Infinity;
-      for (let k = 0; k < n; k++) {
-        if (!medido(c, k)) continue;
-        const v = c.valores[k];
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
-      }
-      // Faixa degenerada — campo constante no recorte — volta para a global.
-      // Esticar um valor único produziria uma superfície de ruído numérico.
-      if (Number.isFinite(mn) && mx - mn > 1e-9) { lo = mn; hi = mx; }
-    }
-    this.faixaCampo = { lo, hi };
-
-    const faixa = hi - lo;
-    const inv = Math.abs(faixa) > 0 ? 1 / faixa : 0;
-
-    for (let j = 0; j < ny; j++) {
-      const lat = latDaLinhaDoBloco(j, ny, r.caixa);
-      for (let i = 0; i < nx; i++) {
-        const k = j * nx + i;
-        const lng = lngDaColunaDoBloco(i, nx, r.caixa);
-        const tem = medido(c, k);
-        const v = tem ? c.valores[k] : lo;
-        const t = Math.max(0, Math.min(1, (v - lo) * inv));
-        pos[k * 3] = (lng - m.lngC) * m.kmPorLng;
-        pos[k * 3 + 1] = base + t * espessura;
-        pos[k * 3 + 2] = (m.latC - lat) * m.kmPorLat;
-        norm[k] = t;
-        const [cr, cg, cb] = tem ? corDoValor(e.stops, v, e.modo) : [90, 96, 104];
-        cor[k * 3] = sRGBparaLinear(cr);
-        cor[k * 3 + 1] = sRGBparaLinear(cg);
-        cor[k * 3 + 2] = sRGBparaLinear(cb);
-      }
-    }
-
-    const idx: number[] = [];
-    for (let j = 0; j < ny - 1; j++) {
-      for (let i = 0; i < nx - 1; i++) {
-        const a = j * nx + i, b = j * nx + i + 1;
-        const cc = (j + 1) * nx + i + 1, d = (j + 1) * nx + i;
-        if (!medido(c, a) || !medido(c, b) || !medido(c, cc) || !medido(c, d)) continue;
-        idx.push(a, b, cc, a, cc, d);
-      }
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute("color", new THREE.BufferAttribute(cor, 3));
-    geo.setAttribute("t", new THREE.BufferAttribute(norm, 1));
-    geo.setIndex(new THREE.BufferAttribute(new Uint32Array(idx), 1));
-    geo.computeVertexNormals();
-    geo.computeBoundingSphere();
+    // A escala local, as cores e os índices moram em campoShader.ts, e o
+    // bloco por tiles usa a MESMA montagem. Aqui só se diz onde cada vértice
+    // fica: km de cena, Y para cima.
+    const montado = geometriaDoCampo(c, e, this.campoLocal, (i, j, t) => {
+      const lat = latDaLinhaDoBloco(j, ny, r.caixa), lng = lngDaColunaDoBloco(i, nx, r.caixa);
+      return [(lng - m.lngC) * m.kmPorLng, base + t * espessura, (m.latC - lat) * m.kmPorLat];
+    });
+    if (!montado) return;
+    this.faixaCampo = montado.faixa;
+    const geo = montado.geo;
 
     this.campoMesh = new THREE.Mesh(geo, this.matCampo);
     this.campoMesh.frustumCulled = false;
@@ -1331,20 +1354,132 @@ export class BlocoCena {
   }
 
   private laco() {
-    const passo = () => {
+    const passo = (now: number) => {
       if (this.descartada) return;
+      // A aba oculta não mostra nada; desenhar nela é trabalho puro. (E6.6)
+      if (!deveDesenhar('bloco')) { this.raf = requestAnimationFrame(passo); return; }
+      this.gpu?.tick();
+      this.grupo.visible=!this.activeGPU||!!this.gpu?.drawable(this.activeGPU.value);
+      const quadroInicio = terrainMetrics.start();
+      if (terrainMetrics.enabled && this.diagPreviousFrame) {
+        terrainMetrics.sample('frameIntervalMs', now - this.diagPreviousFrame);
+        terrainMetrics.sample(`${terrainMetrics.phase}FrameIntervalMs`, now - this.diagPreviousFrame);
+      }
+      this.diagPreviousFrame = now;
+      const cameraInicio = terrainMetrics.start();
       this.controles.update();
+      terrainMetrics.end('cameraUpdateMs', cameraInicio);
+      this.gpuTimer?.begin();
+      const desenhoInicio = terrainMetrics.start();
       this.renderer.render(this.cena, this.camera);
+      terrainMetrics.end('renderSubmitMs', desenhoInicio);
+      this.gpuTimer?.end();
+      if (terrainMetrics.enabled) {
+        if (this.terreno?.geometry.index?.count) terrainMetrics.firstDraw(this.displayedDiagnosticId);
+        terrainMetrics.sample('drawCalls', this.renderer.info.render.calls);
+        terrainMetrics.sample('drawTriangles', this.renderer.info.render.triangles);
+        if (now - this.diagResourcesAt > 1000) { this.diagResourcesAt = now; this.medirRecursos(); }
+      }
+      terrainMetrics.end('frameCpuMs', quadroInicio);
+      contarQuadro('bloco', performance.now() - now);
       this.raf = requestAnimationFrame(passo);
     };
     this.raf = requestAnimationFrame(passo);
   }
 
+  private medirRecursos() {
+    if (this.gpu) {
+      const cpu = cpuResources.snapshot(), gpu = this.gpu.snapshot();
+      for (const [key, value] of Object.entries(cpu)) {
+        if (typeof value === 'number') terrainMetrics.gauge(`cpuResources.${key}`, value);
+      }
+      for (const [prefix, budget] of Object.entries({ cpuBytes: cpu.bytes, cpuMetadata: cpu.metadata, gpuBytes: gpu.bytes, gpuMetadata: gpu.metadata })) {
+        for (const [key, value] of Object.entries(budget)) terrainMetrics.gauge(`${prefix}.${key}`, value);
+      }
+    }
+    const bytes = geometryBytes(this.grupo);
+    for (const [key, value] of Object.entries(bytes)) terrainMetrics.gauge(key, value);
+    terrainMetrics.gauge('rampTextureBytesEstimate', this.texRampa.image.data?.byteLength ?? 0);
+    const c = this.relevo?.campo;
+    terrainMetrics.gauge('residentGridBytes', (c && ArrayBuffer.isView(c.valores) ? c.valores.byteLength : 0) + (c?.valido?.byteLength ?? 0));
+  }
+
+  /** Apenas o laboratório opt-in usa câmera determinística; interação normal não muda. */
+  prepararDiagnostico() {
+    if (!terrainMetrics.enabled) throw new Error('Ative terrainDiagnostics=1');
+    this.renderer.setPixelRatio(1);
+    this.redimensionar(); this.enquadrar();
+    this.controles.enableDamping = false;
+    this.controles.enabled = false;
+    this.diagPreviousFrame = 0;
+    this.diagBase = { position: this.camera.position.clone(), target: this.controles.target.clone() };
+  }
+
+  percorrerDiagnostico(seconds: number) {
+    const base = this.diagBase;
+    if (!base) return;
+    const p = Math.max(0, Math.min(60, seconds));
+    terrainMetrics.phase = p < 10 || p >= 50 ? 'stationary' : 'interaction';
+    const offset = base.position.clone().sub(base.target);
+    let zoom = 1, angle = 0, pan = 0;
+    if (p >= 10 && p < 20) zoom = 1 - .65 * Math.sin((p - 10) / 10 * Math.PI);
+    if (p >= 20 && p < 30) angle = (p - 20) / 10 * Math.PI * 2;
+    if (p >= 30 && p < 40) pan = Math.sin((p - 30) / 10 * Math.PI * 2) * offset.length() * .2;
+    if (p >= 40 && p < 50) { angle = (p - 40) * 2; zoom = .65 + .25 * Math.cos((p - 40) * 3); }
+    offset.multiplyScalar(zoom).applyAxisAngle(new THREE.Vector3(0, 1, 0), angle);
+    this.controles.target.copy(base.target).add(new THREE.Vector3(pan, 0, 0));
+    this.camera.position.copy(this.controles.target).add(offset);
+    this.controles.update();
+  }
+
+  diagnostico() {
+    const gl = this.renderer.getContext();
+    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    return { viewportPhysical: { width: size.x, height: size.y }, dpr: this.renderer.getPixelRatio(),
+      fov: this.camera.fov, camera: this.camera.position.toArray(), target: this.controles.target.toArray(),
+      gpuTimerSupported: this.gpuTimer?.supported ?? false,
+      webglVersion: gl.getParameter(gl.VERSION), renderer: gl.getParameter(gl.RENDERER),
+      geometry: geometryBytes(this.grupo),
+      managedResources:this.gpu?.snapshot()??null,
+      scope: 'Cena do bloco: terreno, paredes, água, régua e agulha. Exclui globo, mapa e campo meteorológico no laboratório.' };
+  }
+
+  descartarRecursosOciosos() { this.gpu?.clear(); }
+
   // ---------------------------------------------------------------- controles
 
+  /**
+   * EXAGERO SEM RECONSTRUIR A MALHA — E5.2.
+   *
+   * Antes isto chamava `reconstruir()`: arrastar o controle disparava um turno
+   * completo de worker por posição do cursor. O relevo não muda de forma quando
+   * se estica a vertical; só a matriz do vértice muda.
+   *
+   * O que ainda é refeito aqui é o que **não** é terreno:
+   *
+   *   campo    a altura dele é VALOR, não altitude, e a faixa em que flutua é
+   *            calculada a partir da extensão vertical do relevo — que acabou
+   *            de mudar. Ele tem que acompanhar, senão a superfície encosta no
+   *            pico ou se perde no alto.
+   *   régua    os traços marcam metros absolutos em posições de cena.
+   *   agulha   idem, e ela cruza as três superfícies.
+   *
+   * São três malhas de algumas dezenas a poucos milhares de vértices, montadas
+   * na thread principal. O terreno, as paredes e a água — que somam centenas de
+   * milhares — não são tocados.
+   */
   definirExagero(x: number) {
-    this.exagero = Math.max(1, Math.min(60, x));
-    this.reconstruir();
+    const novo = Math.max(1, Math.min(60, x));
+    if (novo === this.exagero) return;
+    this.exagero = novo;
+    this.matTerreno.uniforms.uExagero.value = novo;
+    this.matParede.uniforms.uExagero.value = novo;
+    this.matAgua.uniforms.uExagero.value = novo;
+    this.exageroAplicado++;
+    if (!this.terreno) return;
+    this.reconstruirCampo();
+    this.construirRegua();
+    this.construirAgulha();
   }
   definirAlturaCampo(km: number) {
     this.alturaCampoKm = Math.max(0, km);
@@ -1385,7 +1520,7 @@ export class BlocoCena {
    */
   definirMultiploCurvas(m: number) {
     this.multiploCurvas = Math.max(0.125, Math.min(8, m));
-    this.reconstruir();
+    this.aplicarEstilo();
   }
 
   /**
@@ -1397,13 +1532,13 @@ export class BlocoCena {
    */
   definirRampaAdaptativa(on: boolean) {
     this.adaptarRampa = on;
-    this.reconstruir();
+    this.aplicarEstilo();
   }
 
   /** Cor em faixas discretas de altitude, alinhadas às curvas de nível. */
   definirFaixas(on: boolean) {
     this.faixas = on;
-    this.reconstruir();
+    this.aplicarEstilo();
   }
 
   /**
@@ -1414,7 +1549,7 @@ export class BlocoCena {
    */
   definirPercentis(on: boolean) {
     this.percentis = on;
-    this.reconstruir();
+    this.aplicarEstilo();
   }
 
   /** A lâmina d'água no zero. Só aparece se houver profundidade no recorte. */
@@ -1463,6 +1598,10 @@ export class BlocoCena {
       percentis: this.percentis,
       /** quanto do recorte satura fora da faixa de cor, em pontos percentuais */
       saturadoPct: this.percentis ? 4 : 0,
+      /** aplicações de estilo sem reconstrução — a meta da E5.3 */
+      estiloAplicado: this.estiloAplicado,
+      /** trocas de exagero sem reconstrução — a meta da E5.2 */
+      exageroAplicado: this.exageroAplicado,
       rampaAdaptativa: this.adaptarRampa,
       curvas: this.curvas,
       faixas: this.faixas,
@@ -1488,10 +1627,11 @@ export class BlocoCena {
     for (const o of [this.terreno, this.paredes, this.campoMesh, this.agua]) {
       if (!o) continue;
       this.grupo.remove(o);
-      o.geometry.dispose();
+      if(!this.activeGPU||o===this.campoMesh)o.geometry.dispose();
     }
     this.terreno = null; this.paredes = null; this.campoMesh = null;
     this.agua = null;
+    this.activeGPU?.release();this.activeGPU=null;
     if (this.regua) {
       for (const f of this.regua.children) {
         const m = f as THREE.Line;
@@ -1513,14 +1653,22 @@ export class BlocoCena {
   }
 
   dispose() {
+    this.definirAnalise(null);
+    this.geometryOperation.cancel();
+    this.stopObserving?.();
+    this.gpuTimer?.dispose();
     this.descartada = true;
+    this.baixaDaSuperficie?.();
     cancelAnimationFrame(this.raf);
     this.limparMalhas();
+    this.releaseRelief?.();this.releaseRelief=undefined;
+    this.relevo=null;this.campo=null;
+    this.renderer.domElement.removeEventListener('webglcontextrestored',this.restoreManagedResources);
     this.matTerreno.dispose();
     this.matParede.dispose();
     this.matCampo.dispose();
     this.matAgua.dispose();
-    this.texRampa.dispose();
+    if(this.releaseTexture)this.releaseTexture();else this.texRampa.dispose();
     this.controles.dispose();
     // O RENDERIZADOR NÃO É DESCARTADO, e é isso que conserta o defeito.
     //

@@ -29,6 +29,7 @@ import { Limite } from "../Limite";
 import { PainelAvisos, type Resposta as RespostaAvisos } from "../avisos/PainelAvisos.tsx";
 import { useFonte } from "../../dados/usarFonte.ts";
 import { ReguaAtiva } from "../instrument/ReguaAtiva.tsx";
+import { LegendaDeMarcadores } from "../instrument/LegendaDeMarcadores";
 
 const CHAVE_CHAT = "obs:chat:aberto";
 
@@ -146,6 +147,8 @@ export const AppShell: React.FC = () => {
         />
       </Limite>
       <ReguaAtiva />
+      {/* A escala das camadas de OCORRÊNCIA, que a régua não cobre. */}
+      <LegendaDeMarcadores />
       <StatusBar
         avisosVigentes={avisos.dado?.vigentes ?? null}
         aoAbrirAvisos={() => setAvisosAbertos(true)}

@@ -1,0 +1,28 @@
+{
+  "fogo_oni": {
+    "linhas": 1080,
+    "oni_ausente": 0,
+    "chaves_duplicadas": 0
+  },
+  "temperatura": {
+    "linhas": 1098,
+    "dias_18h": 1085,
+    "dias_22h": 1077
+  },
+  "ciclones_sa": {
+    "posicoes": 119,
+    "sistemas_unicos": 3,
+    "posicoes_sem_vento_usa": 0
+  },
+  "ciclones_na": {
+    "posicoes": 11362,
+    "sistemas_unicos": 193,
+    "posicoes_sem_vento_usa": 0
+  },
+  "sha256_saidas": {
+    "fogo_oni_2010_2024.csv": "acd9ad9fb92b92f0668a3d5e7553ba79a0b1f720c0dec9173e2b90763693d7a8",
+    "temperatura_diaria_2024.csv": "2609862c3f2ece9d11bbfa9c0a915d5947e926ec68757e19f0d588f3e3dc529e",
+    "trajetorias_na.csv": "eb2f4975e3e224afb293994485777a76f9a516f022437910c2dc7909b689a2c3",
+    "trajetorias_sa.csv": "8eb2bcec4ca1f6f4ce72aeef17748393d4ad0ae12a1bfb0c7b8a74f062963889"
+  }
+}

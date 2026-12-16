@@ -13,13 +13,54 @@
 // -----------------------------------------------------------------------------
 
 import { create } from "zustand";
+import { LatestOperation } from '../terrain/pipeline/latest.ts';
 import {
   caixaEmVolta, montarRelevo, temCoberturaDeRelevo,
   type RelevoPronto, type Qualidade,
 } from "../bloco/relevo.ts";
 
 /** Tamanhos oferecidos, em quilômetros de lado. */
+import type { Camada } from '../terrain/analysis/atlas.ts';
+import { analisarBloco, completarAnalise, entradaDoBloco, type AnaliseDoBloco } from '../bloco/analise.ts';
+import { TERRAIN_CONFIG } from '../diagnostics/terrainMetrics.ts';
+import { terrainPipeline } from '../terrain/pipeline/service.ts';
+
 export const LADOS = [30, 60, 120, 250, 500] as const;
+
+export interface EstadoDaAnaliseDoBloco {
+  estado: 'ociosa' | 'calculando' | 'pronta' | 'erro';
+  resultado: AnaliseDoBloco | null;
+  /** o relevo de que ela é -- análise de outro relevo nunca é mostrada */
+  relevo: RelevoPronto | null;
+  mensagem?: string;
+}
+const ANALISE_OCIOSA: EstadoDaAnaliseDoBloco = { estado: 'ociosa', resultado: null, relevo: null };
+
+/**
+ * Horn na grade do recorte: no worker quando o caminho é `worker`, senão aqui.
+ *
+ * A entrada é COPIADA antes de ir ao worker. Ela aponta para a grade do relevo
+ * que a cena está desenhando, e transferir o buffer o deixaria vazio deste
+ * lado -- a nota de propriedade da E2, que vale para qualquer transferência.
+ */
+async function calcularAnaliseDoBloco(r: RelevoPronto): Promise<AnaliseDoBloco> {
+  const entrada = entradaDoBloco(r);
+  if (TERRAIN_CONFIG.active === 'worker') {
+    try {
+      const p = terrainPipeline();
+      const copia = { ...entrada, alturas: entrada.alturas.slice(), valido: entrada.valido.slice() };
+      const d = await p.workers.run('derivadas', () => ({ input: copia, transfer: [copia.alturas.buffer as ArrayBuffer, copia.valido.buffer as ArrayBuffer] }),
+        new AbortController().signal);
+      return completarAnalise(r, d.value);
+    } catch (e) {
+      // Sem worker neste ambiente: a conta é a mesma, só roda aqui.
+      if (!(e instanceof Error) || !/worker/i.test(e.message)) throw e;
+    }
+  }
+  await new Promise(ok => setTimeout(ok, 0));   // deixa a tela mostrar "calculando" antes
+  return analisarBloco(r);
+}
+const loading = new LatestOperation<RelevoPronto>(r=>r.residency?.release());
 
 interface BlocoState {
   // ---- configuração ----
@@ -99,9 +140,18 @@ interface BlocoState {
   // ---- dado ----
   relevo: RelevoPronto | null;
   carregando: boolean;
+  /** camada mostrada no terreno (passo 1): trocar não recarrega nada */
+  camada: Camada;
+  /** azimute do sol do sombreamento, em graus de bússola */
+  azimute: number;
+  analise: EstadoDaAnaliseDoBloco;
   erro: string | null;
   /** identidade do que está carregado: lat|lng|lado */
   chave: string;
+
+  /** A janela do recorte tapa a vista inteira? Ver src/render/cobertura.ts. */
+  tapaAVista: boolean;
+  setTapaAVista: (v: boolean) => void;
 
   abrir: (lat: number, lng: number) => void;
   fechar: () => void;
@@ -122,10 +172,15 @@ interface BlocoState {
   setAlturaCampo: (km: number) => void;
   setOpacidadeCampo: (o: number) => void;
   carregar: () => Promise<void>;
+  setCamada: (c: Camada) => void;
+  setAzimute: (a: number) => void;
+  /** calcula a análise do relevo atual, se alguma camada precisar dela */
+  analisar: () => Promise<void>;
 }
 
 export const useBlocoStore = create<BlocoState>((set, get) => ({
   aberto: false,
+  tapaAVista: false,
   lat: null,
   lng: null,
   ladoKm: 60,
@@ -146,16 +201,27 @@ export const useBlocoStore = create<BlocoState>((set, get) => ({
   opacidadeCampo: 0.78,
 
   relevo: null,
+  camada: 'elevacao',
+  azimute: 315,
+  analise: ANALISE_OCIOSA,
   carregando: false,
   erro: null,
   chave: "",
 
-  abrir: (lat, lng) => set({ aberto: true, lat, lng }),
-  fechar: () => set({ aberto: false }),
+  abrir: (lat, lng) => {
+    const previous = get();
+    if (previous.aberto && previous.lat === lat && previous.lng === lng) return;
+    loading.cancel();
+    if(previous.lat!==lat||previous.lng!==lng)previous.relevo?.residency?.release();
+    set({ aberto: true, lat, lng, carregando: false, erro: null,
+      ...(previous.lat !== lat || previous.lng !== lng ? { relevo: null, chave: '' } : {}) });
+  },
+  fechar: () => { loading.cancel(); set({ aberto: false, carregando: false, tapaAVista: false }); },
+  setTapaAVista: (v) => { if (get().tapaAVista !== v) set({ tapaAVista: v }); },
 
   // Mudar o LADO é outro recorte: o dado precisa vir de novo, e a chave zera
   // para forçar isso. Mudar o exagero não toca o dado — é só geometria.
-  setLadoKm: (km) => set({ ladoKm: Math.max(5, Math.min(2000, km)), chave: "" }),
+  setLadoKm: (km) => { loading.cancel(); get().relevo?.residency?.release(); set({ ladoKm: Math.max(5, Math.min(2000, km)), chave: '', relevo: null, carregando: false }); },
   setExagero: (exagero) => set({ exagero: Math.max(1, Math.min(60, exagero)) }),
   setMostrarCampo: (mostrarCampo) => set({ mostrarCampo }),
   setMostrarParedes: (mostrarParedes) => set({ mostrarParedes }),
@@ -166,7 +232,7 @@ export const useBlocoStore = create<BlocoState>((set, get) => ({
   // `chave: ""` força a rebusca: a qualidade muda a grade E o nível de tile,
   // então o relevo em mãos já não serve. Sem isto, trocar de modo não faria
   // nada — o mesmo defeito que `setLadoKm` já tinha resolvido.
-  setQualidade: (qualidade) => set({ qualidade, chave: "" }),
+  setQualidade: (qualidade) => { loading.cancel(); set({ qualidade, chave: '', carregando: false }); },
   // NÃO zera a chave: a equidistância é desenho, e não dado. Rebuscar os tiles
   // por causa dela gastaria orçamento para receber exatamente o mesmo relevo.
   setMultiploCurvas: (multiploCurvas) =>
@@ -178,9 +244,34 @@ export const useBlocoStore = create<BlocoState>((set, get) => ({
   setAlturaCampo: (alturaCampo) => set({ alturaCampo: Math.max(0, alturaCampo) }),
   setOpacidadeCampo: (opacidadeCampo) => set({ opacidadeCampo }),
 
+  setCamada: (camada) => { set({ camada }); void get().analisar(); },
+  setAzimute: (a) => set({ azimute: ((Math.round(a) % 360) + 360) % 360 }),
+
+  // PREGUIÇOSA: só calcula quando uma camada de análise está escolhida, e uma
+  // vez por relevo. Quem só olha a elevação não paga a conta.
+  analisar: async () => {
+    const { relevo, camada, analise } = get();
+    if (!relevo || camada === 'elevacao' || analise.relevo === relevo) return;
+    set({ analise: { estado: 'calculando', resultado: null, relevo } });
+    try {
+      const resultado = await calcularAnaliseDoBloco(relevo);
+      // O relevo pode ter mudado enquanto a conta corria: resultado obsoleto
+      // não é publicado (a mesma regra de geração da E2).
+      if (get().relevo !== relevo) return;
+      set({ analise: { estado: 'pronta', resultado, relevo } });
+    } catch (e) {
+      if (get().relevo !== relevo) return;
+      set({ analise: { estado: 'erro', resultado: null, relevo, mensagem: e instanceof Error ? e.message : String(e) } });
+    }
+  },
+
   carregar: async () => {
     const { lat, lng, ladoKm, chave, aberto, qualidade } = get();
     if (!aberto || lat == null || lng == null) return;
+    // POR TILES (o padrão desde o passo 2), o terreno vem por streaming direto
+    // na cena. Baixar a grade inteira aqui seria pagar o download duas vezes
+    // para desenhar uma delas.
+    if (TERRAIN_CONFIG.active === 'tiled') { if (get().carregando) set({ carregando: false }); return; }
 
     // Quatro casas na chave: o bloco não muda de lugar por um centésimo de
     // grau, e uma chave mais fina refaria a busca a cada clique próximo.
@@ -190,7 +281,7 @@ export const useBlocoStore = create<BlocoState>((set, get) => ({
     if (nova === chave) return;
 
     set({ carregando: true, erro: null });
-    try {
+    await loading.run(nova, async signal => {
       // LIMITE PERMANENTE vem ANTES da tentativa. Além de ±85,05° não há tile
       // e não vai haver: o Web Mercator não alcança o polo. Buscar mesmo assim
       // gastaria requisição para receber 404 e produzir a mensagem errada —
@@ -203,22 +294,23 @@ export const useBlocoStore = create<BlocoState>((set, get) => ({
           "O recorte 3D não alcança as calotas.",
         );
       }
-      const relevo = await montarRelevo(caixaEmVolta(lat, lng, ladoKm), qualidade);
+      const relevo = await montarRelevo(caixaEmVolta(lat, lng, ladoKm), qualidade, signal);
       if (relevo.tiles === 0) {
+        relevo.residency?.release();
         throw new Error(
           "nenhum tile de elevação respondeu para esta região — " +
           "há cobertura de terreno faltando aqui.",
         );
       }
-      set({ relevo, carregando: false, chave: nova });
-    } catch (e) {
+      return relevo;
+    }, relevo => {get().relevo?.residency?.release();set({ relevo, carregando: false, chave: nova });void get().analisar();}, e => {
       // Sem terreno inventado. Um bloco plano no nível do mar seria a coisa
       // mais fácil de desenhar e a mais fácil de acreditar.
       set({
         carregando: false,
         erro: e instanceof Error ? e.message : String(e),
-        relevo: null, chave: "",
+        chave: "",
       });
-    }
+    });
   },
 }));

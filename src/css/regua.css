@@ -105,3 +105,102 @@
   .regua { left: 8px; right: 8px; width: auto; bottom: 34px; }
   .regua-pe { display: none; }
 }
+
+/* ---------------------------------------------------------------------------
+   O CARTÃO DO MARCADOR
+
+   Aparece ao passar o mouse sobre um sismo, um foco, uma estação ou um
+   ciclone. Substitui o `pointLabel` do globe.gl, que saiu junto com os pontos
+   antigos (ver src/globo/marcadores.ts).
+
+   `pointer-events: none` é o que impede o cartão de roubar o próprio evento
+   que o criou: sem isso, ele aparece sob o cursor, o ponteiro sai do canvas, o
+   cartão some, o ponteiro volta ao canvas -- e o conjunto pisca sem parar.
+--------------------------------------------------------------------------- */
+.marcador-cartao {
+  position: absolute;
+  z-index: 40;
+  display: none;
+  pointer-events: none;
+  max-width: 24ch;
+  padding: 4px 8px;
+  border: 1px solid var(--rule, #2a3644);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-1, #0d141c) 88%, transparent);
+  color: var(--ink-1, #e8eef6);
+  font-size: var(--t-micro, 11px);
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  box-shadow: 0 6px 18px #0009;
+}
+
+/* ---------------------------------------------------------------------------
+   A LEGENDA DOS MARCADORES
+
+   Fileira de botões no canto inferior DIREITO, e um cartão que abre acima do
+   botão clicado. Duas regras de lugar, e as duas vieram de erro medido:
+
+   - NÃO SOBRE O PAINEL. A primeira versão ficava em `left: 12px` e tapava a
+     coluna onde se escolhem os efeitos que ela explica. A régua já resolvera
+     isso à esquerda (`--panel-w`); aqui a saída é o outro canto, que está
+     livre porque as janelas flutuantes são posicionadas por quem usa.
+
+   - NÃO ABERTA O TEMPO TODO. Legenda é consulta: fica à mão, não à frente.
+     Fechada, ela ocupa uma linha de ~28 px de altura.
+--------------------------------------------------------------------------- */
+.legmarca {
+  position: absolute;
+  right: 12px;
+  bottom: 38px;              /* a mesma linha de base da régua */
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--s-2, 8px);
+  max-width: min(34ch, calc(100vw - var(--panel-w) - 48px));
+}
+
+.legmarca-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+
+.legmarca-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px 3px 5px;
+  border: 1px solid var(--rule, #2a3644);
+  border-radius: 999px;
+  background: var(--scrim, #0d141cdd);
+  color: var(--ink-2, #b8c4d2);
+  font-size: var(--t-micro, 11px);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: color 120ms, border-color 120ms, background 120ms;
+}
+.legmarca-chip:hover { color: var(--ink-1, #e8eef6); border-color: var(--rule-hi, #3b4a5c); }
+.legmarca-chip-on {
+  color: var(--ink-1, #e8eef6);
+  border-color: var(--fam-analise, #5ad0c0);
+  background: color-mix(in srgb, var(--fam-analise, #5ad0c0) 12%, var(--scrim, #0d141cdd));
+}
+
+.legmarca-cartao {
+  padding: 7px 10px;
+  border: 1px solid var(--rule, #2a3644);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-1, #0d141c) 92%, transparent);
+  font-size: var(--t-micro, 11px);
+  line-height: 1.4;
+  box-shadow: 0 8px 24px #0007;
+}
+.legmarca-cab { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; color: var(--ink-1, #e8eef6); }
+.legmarca-classes, .legmarca-tamanhos { display: flex; flex-wrap: wrap; gap: 3px 10px; color: var(--ink-2, #b8c4d2); }
+.legmarca-tamanhos { align-items: center; margin-top: 3px; }
+.legmarca-item { display: inline-flex; align-items: center; gap: 4px; }
+.legmarca-cor { display: inline-block; width: 10px; height: 10px; border-radius: 2px; border: 1px solid #0006; }
+.legmarca-bola { display: inline-block; border-radius: 50%; border: 1px solid #0006; }
+.legmarca-nota { margin: 4px 0 0; color: var(--ink-4, #7d8b9c); }
+
+/* Numa tela estreita a régua e a legenda disputam a mesma faixa: a legenda
+   sobe para cima dela, porque a régua é leitura contínua e a legenda é
+   consulta. */
+@media (max-width: 900px) {
+  .legmarca { bottom: calc(38px + 92px); }
+}

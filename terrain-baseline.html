@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ObservEarth — Baseline do terreno</title>
+<style>
+body { margin:20px; background:#0b1120; color:#e8edf5; font:15px/1.5 system-ui; }
+main { max-width:1100px; margin:auto; } h1 { font-size:24px; } label { margin-right:18px; }
+button,select,input { font:inherit; padding:6px 10px; margin:4px; } button { cursor:pointer; }
+#viewport { width:960px; height:600px; max-width:none; border:1px solid #526075; }
+#status { min-height:1.5em; } pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+a { color:#93c5fd; } .note { color:#b9c4d8; } canvas { display:block; }
+</style></head>
+<body><main><h1>Baseline do terreno · Etapa 0</h1>
+<p>Medir a implementação atual para comparar a migração. Esta página usa o renderer e os dados reais do bloco.</p>
+<p class="note">Vista 960 × 600, DPR 1, qualidade média, exagero 14. Mantenha a página visível. O relatório identifica cache não controlado e dados ausentes.</p>
+<label>Cenário <select id="scenario"><option value="all">Todos os seis cenários</option></select></label>
+<label>Repetições <input id="repetitions" type="number" min="1" max="3" value="3" size="2"></label>
+<label>Duração por passagem <select id="duration"><option value="60">60 segundos · baseline</option><option value="10">10 segundos · verificação rápida</option></select></label>
+<p><button id="start">Iniciar medição</button><button id="stop" disabled>Parar após esta passagem</button><button id="export" disabled>Exportar relatório JSON</button>
+<a href="/?terrainPath=legacy">Abrir aplicação no caminho legado</a></p>
+<p id="status" role="status">Pronto para medir.</p><div id="viewport" aria-label="Terreno de referência"></div>
+<pre id="summary">Nenhuma medição realizada.</pre></main>
+<script type="module" src="/src/diagnostics/terrainBaseline.ts"></script></body></html>

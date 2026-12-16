@@ -21,6 +21,7 @@ import React, { useEffect, useState } from "react";
 import { useLayerStore } from "../../store/layerStore";
 import { useFontesStore } from "../../store/fontesStore.ts";
 import { ShieldCheck, ShieldAlert, ShieldX, AlertTriangle } from "lucide-react";
+import { ATRIBUICAO_BASE } from "../../mapaBase";
 
 interface Props {
   /** quantos avisos estão vigentes agora; null enquanto não se sabe */
@@ -76,6 +77,9 @@ export const StatusBar: React.FC<Props> = ({ avisosVigentes = null, aoAbrirAviso
       </div>
 
       <div className="statusbar-lado">
+        {/* Atribuição do mapa de base: a licença do mosaico (CC BY-NC-SA 4.0)
+            a exige na tela. Ver src/mapaBase.ts. */}
+        <span title={ATRIBUICAO_BASE} style={{ opacity: 0.7 }}>BASE: Sentinel-2 cloudless 2025 · EOX</span>
         {/* A primeira fonte listada é a pior notícia — `resumir` já ordena
             indisponível antes de degradada. */}
         {r.avisos[0] && (

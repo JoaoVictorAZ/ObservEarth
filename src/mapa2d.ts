@@ -19,23 +19,43 @@
 // motor. Era assim antes de existir modo 2D, por acaso feliz de arquitetura.
 // -----------------------------------------------------------------------------
 
+import { urlDoTerreno } from "./terrain/core/urlTerreno.ts";
 import * as THREE from "three";
+import { TEXTURAS_DA_TERRA } from "./texturasDaTerra";
+import { FronteirasGlobo } from "./fronteiras";
+import { AreasGlobo } from "./areasGlobo";
+import { urlDasEstradas, PESO_ESTRADAS, FONTE_ESTRADAS, NIVEL_MIN_ESTRADAS } from "./estradas";
+import { ouvinteCom } from "./ouvintes";
+import { FONTE_CAMPO, lerUrlDeCampo, chaveDoCampo, urlDoTileDeCampo, type CampoEmTiles } from "./campoTiles";
+import {
+  REFERENCIAS_PADRAO, fronteirasOcultas, viasOcultas, areasOcultas, type EstadoDeReferencias,
+} from "./referencias";
+import { tomarRenderizador, devolverRenderizador } from "./render/contextos.ts";
+// A inscrição da superfície é de `GlobeViewport`, que conhece o ciclo de vida
+// do motor; aqui só se pergunta e se conta.
+import { deveDesenhar, contarQuadro } from "./render/quadro.ts";
 import { WindGPU } from "./windGPU";
 import { PerfMonitor, TIERS, type FrameStats } from "./perf";
 import type { Quake, WindGrid, IsobarSet, Fire, MotorGeo } from "./tipos";
 import {
-  MUNDO_W, MUNDO_H, COPIAS,
+  MUNDO_W, MUNDO_H, COPIAS, ALTURA_MIN,
   aplicarZoom, travarVista, larguraGraus, daTela, naTela, enrolarLng, cruzaEmenda,
   janelaDaVista, mudouBastante,
   type Vista, type Janela,
 } from "./projecao";
 import {
-  planoDeTiles, tilesEm, tilesMercator, nivelRelevo, mercY, alturaTerrarium,
+  planoDeTiles, tilesEm, tilesDeReserva, tilesMercator, nivelRelevo, mercY, alturaTerrarium,
   LAT_MERC, type Tile,
 } from "./tiles";
+import { BASE_FONTE, urlDaBase, pedirNormal, NIVEL_MINIMO_DA_NORMAL } from "./mapaBase";
+import { MARCA_VERT, MARCA_FRAG } from "./marcadores/glsl";
+import { marcadorDeSismo, marcadorDeFoco, marcadorDeAr, marcadorDeHospital, marcadorDeCiclone,
+  marcadorDeEstacao, marcadorDeExtremo, codigoDoTipo, giroDoCiclone, type Marcador } from "./marcadores/glifos";
+import { avancarEntrada } from "./piramideGlobo";
 
-const TEX_BASE = "https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg";
-const TEX_NOITE = "https://unpkg.com/three-globe/example/img/earth-night.jpg";
+// Locais, e não do unpkg: ver src/texturasDaTerra.ts.
+const TEX_BASE = TEXTURAS_DA_TERRA.day;
+const TEX_NOITE = TEXTURAS_DA_TERRA.night;
 
 // -----------------------------------------------------------------------------
 // SHADERS
@@ -68,6 +88,19 @@ const RASTER_FRAG = /* glsl */ `
     vec4 c = texture2D(uMap, vec2(vUv.x, 1.0 - vUv.y));
     if (c.a < 0.05) discard;
     gl_FragColor = vec4(c.rgb, c.a * uOpacity * uFade);
+    // A CONVERSAO DE VOLTA PARA sRGB, QUE FALTAVA.
+    //
+    // A textura e marcada como sRGB (carregarTextura), entao a GPU a decodifica
+    // para linear na leitura. Um ShaderMaterial nao encodifica a saida sozinho:
+    // sem este include, valor linear ia cru para uma tela que o le como sRGB, e
+    // a imagem saia escura. Medido em 22/09/2026, mesma cena em Sao Paulo: o
+    // globo (que ja tinha o include) devolvia (109, 102, 82) e o mapa plano
+    // (46, 37, 26) -- de 2,3 a 3,2 vezes mais escuro, dependendo do canal.
+    //
+    // So aqui, e nao nos outros shaders do arquivo: as cores do vento, do
+    // relevo e da noite foram escolhidas OLHANDO esta mesma tela, entao elas
+    // ja estao calibradas no espaco em que saem.
+    #include <colorspace_fragment>
   }
 `;
 
@@ -86,6 +119,47 @@ const RASTER_FRAG = /* glsl */ `
  * dado duas vezes — reprojetar na CPU e depois deixar a GPU interpolar
  * borraria detalhe que custou requisição.
  */
+/**
+ * O TILE DO MAPA DE BASE, com o relevo do dado de altitude.
+ *
+ * A luz vem do NOROESTE, que e a convencao cartografica -- e nao do Sol de
+ * verdade: no mapa plano nao ha terminador, e sombra vinda do sul faz o olho
+ * ler vale como montanha (relevo invertido).
+ *
+ * A normal chega pronta do servidor (server/relevoTiles.js), no referencial
+ * leste/norte/cima. Alfa 0 e tile sem cobertura: ali nao ha sombra nenhuma,
+ * em vez de uma superficie lisa inventada.
+ */
+const BASE_RELEVO_FRAG = /* glsl */ `
+  precision highp float;
+  uniform sampler2D uMap;
+  uniform sampler2D uNormal;
+  uniform float uTemNormal;
+  uniform float uForca;
+  uniform float uOpacity;
+  uniform float uFade;
+  varying vec2 vUv;
+
+  void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec4 c = texture2D(uMap, uv);
+    if (c.a < 0.05) discard;
+    vec3 cor = c.rgb;
+    if (uTemNormal > 0.5) {
+      vec4 nm = texture2D(uNormal, uv);
+      if (nm.a > 0.5) {
+        vec3 n = normalize(vec3((nm.xy * 2.0 - 1.0) * uForca, max(nm.z * 2.0 - 1.0, 0.05)));
+        // Sol a 315 graus (noroeste), 45 graus acima do horizonte.
+        vec3 L = normalize(vec3(-0.5, 0.5, 0.707));
+        float luz = clamp((dot(n, L) + 0.35) / 1.35, 0.0, 1.0);
+        cor *= 0.55 + 0.9 * luz;
+      }
+    }
+    gl_FragColor = vec4(cor, c.a * uOpacity * uFade);
+    #include <colorspace_fragment>
+  }
+`;
+
 const RELEVO_FRAG = /* glsl */ `
   precision highp float;
   uniform sampler2D uMap;
@@ -143,6 +217,9 @@ const RELEVO_FRAG = /* glsl */ `
     }
 
     cor *= 0.55 + luz * 0.75;
+    // saida: direta -- a rampa hipsometrica deste shader e' escrita com
+    // literais em espaco de exibicao, e o sombreado apenas os multiplica.
+    // Nao ha ida ao linear a desfazer.
     gl_FragColor = vec4(cor, uOpacity);
   }
 `;
@@ -151,10 +228,29 @@ const VENTO_FRAG = /* glsl */ `
   precision highp float;
   uniform sampler2D uMap;
   uniform float uOpacity;
+  // A JANELA DE SIMULACAO em UV global: x0, y0, largura, altura.
+  //
+  // O PLANO COBRE O MUNDO INTEIRO (criarRaster usa MUNDO_W x MUNDO_H) e a
+  // textura de rastro cobre so a janela desde 22/09/2026 -- entao ela vinha
+  // sendo ESTICADA por todo o planeta. Medido na captura de 23/09 a 6,1 graus
+  // de vista: janela de 0,0307 do mundo, ou seja ampliacao de 32x, e cada
+  // particula virava uma mancha azul de ~50 px sobre a imagem de 10 m. O
+  // escoamento tambem aparecia no lugar errado, o que era pior e menos obvio.
+  //
+  // Mundo inteiro e (0,0,1,1) e a conta vira identidade. Mesma correcao do
+  // WIND_FRAG do globo (src/globe.ts).
+  uniform vec4 uJanela;
   varying vec2 vUv;
 
   void main() {
-    vec4 c = texture2D(uMap, vec2(vUv.x, 1.0 - vUv.y));
+    vec2 uvMundo = vec2(vUv.x, 1.0 - vUv.y);
+    // fract em x porque a janela atravessa o antimeridiano no Pacifico; em y
+    // nao, que ali nao ha volta.
+    vec2 uv = vec2(fract(uvMundo.x - uJanela.x) / uJanela.z,
+                   (uvMundo.y - uJanela.y) / uJanela.w);
+    if (uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
+
+    vec4 c = texture2D(uMap, uv);
     if (c.a < 0.015) discard;
 
     // No globo havia um corte de limbo (esconder o que está de perfil) e um
@@ -165,6 +261,8 @@ const VENTO_FRAG = /* glsl */ `
     // de reprojeção; no mapa plano o esticamento é a projeção sendo honesta
     // sobre o que ela é. Esconder ali seria apagar dado real do Ártico, que é
     // justamente onde a corrente de jato importa.
+    // saida: direta -- alvo de rastro do vento, ja composto em espaco de
+    // exibicao. Mesma razao do WIND_FRAG do globo.
     gl_FragColor = vec4(c.rgb, c.a * uOpacity);
   }
 `;
@@ -200,6 +298,8 @@ const NOITE_FRAG = /* glsl */ `
     float sombra = (1.0 - luz) * uForca;
     if (sombra < 0.01) discard;
 
+    // saida: direta -- literal quase preto, escolhido olhando a tela, com a
+    // sombra inteiramente no alfa. Nao ha cor calculada em linear aqui.
     gl_FragColor = vec4(0.01, 0.02, 0.05, sombra);
   }
 `;
@@ -228,42 +328,9 @@ const PONTO_FRAG = /* glsl */ `
     // núcleo sólido com borda suave: legível a 6 px, sem serrilhado a 60
     float a = 1.0 - smoothstep(0.72, 1.0, r);
     float brilho = 1.0 - smoothstep(0.0, 0.55, r);
+    // saida: direta -- vCor e' atributo de vertice preenchido em espaco de
+    // exibicao; o mapa plano nao chama sRGBparaLinear em lugar nenhum.
     gl_FragColor = vec4(vCor + brilho * 0.35, a);
-  }
-`;
-
-/** Anel pulsante dos sismos: o mesmo gesto do globo, feito em shader. */
-const ANEL_VERT = /* glsl */ `
-  precision highp float;
-  attribute float aTam;
-  attribute float aFase;
-  attribute float aPeriodo;
-  attribute vec3 aCor;
-  uniform float uTempo;
-  uniform float uEscala;
-  varying vec3 vCor;
-  varying float vFase;
-  void main() {
-    float t = fract(uTempo / aPeriodo + aFase);
-    vFase = t;
-    vCor = aCor;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = aTam * uEscala * (0.15 + t * 0.85);
-  }
-`;
-
-const ANEL_FRAG = /* glsl */ `
-  precision highp float;
-  varying vec3 vCor;
-  varying float vFase;
-  void main() {
-    vec2 d = gl_PointCoord - 0.5;
-    float r = length(d) * 2.0;
-    if (r > 1.0) discard;
-    float anel = smoothstep(0.62, 0.90, r) * (1.0 - smoothstep(0.90, 1.0, r));
-    float a = anel * (1.0 - vFase) * 0.85;
-    if (a < 0.01) discard;
-    gl_FragColor = vec4(vCor, a);
   }
 `;
 
@@ -280,34 +347,23 @@ interface ItemTile {
   malhas: THREE.Mesh[];
   material: THREE.ShaderMaterial;
   tex: THREE.Texture | null;
+  /** normal do relevo, só nos tiles do mapa de base */
+  normal?: THREE.Texture | null;
+  /** 0 a 1: quanto do tile já entrou (ver entrarTiles) */
+  entrada?: number;
 }
 
-const EMBER: [number, [number, number, number]][] = [
-  [0.00, [176, 42, 16]],
-  [0.35, [236, 108, 24]],
-  [0.68, [255, 190, 74]],
-  [1.00, [255, 248, 232]],
-];
-
-function brasa(k: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, k));
-  for (let i = 1; i < EMBER.length; i++) {
-    const [v1, c1] = EMBER[i];
-    if (t > v1) continue;
-    const [v0, c0] = EMBER[i - 1];
-    const f = (v1 - v0) === 0 ? 0 : (t - v0) / (v1 - v0);
-    return [c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f];
-  }
-  return EMBER[EMBER.length - 1][1];
-}
+// A rampa de brasa do fogo mora agora em `src/marcadores/glifos.ts`, junto
+// com a regra de tamanho e a legenda -- uma tabela só para os dois motores.
 
 export class MapEngine implements MotorGeo {
-  private container: HTMLElement | null = null;
   private renderer: THREE.WebGLRenderer | null = null;
   private scene = new THREE.Scene();
   private camera = new THREE.OrthographicCamera(-180, 180, 90, -90, -100, 100);
   private raf = 0;
   private disposed = false;
+  /** todos os ouvintes deste motor; ver src/ouvintes.ts */
+  private ouvintes = new AbortController();
 
   private vista: Vista = { lng: -48, lat: -15, alturaGraus: 120 };
   private largura = 1;
@@ -334,6 +390,13 @@ export class MapEngine implements MotorGeo {
   // pirâmide de tiles
   private geoTile = new THREE.PlaneGeometry(1, 1, 1, 1);
   private tiles = new Map<string, ItemTile>();
+  // O MAPA DE BASE POR TILES: a mesma fonte do globo (Sentinel-2, ~10 m), uma
+  // pirâmide própria, acima da textura única e abaixo da noite.
+  private tilesBase = new Map<string, ItemTile>();
+  private nivelBase = -1;
+  private nivelBaseAnterior = -1;
+  /** o nivel atual da base esta inteiro? decide quem mais desenha */
+  private baseCompleta = false;
   private camadaTile: string | null = null;
   private nivelAtual = -1;
   private nivelAnterior = -1;
@@ -355,6 +418,8 @@ export class MapEngine implements MotorGeo {
   private windGrid: WindGrid | null = null;
   private windOn = false;
   private densidadeVento = 1;
+  /** opacidade pedida pela interface; ver setWindOpacity */
+  private opacidadeVento = 0.85;
   /** recorte atual da simulação; começa no mundo inteiro */
   private janelaVento: Janela = { x: 0, y: 0, w: 1, h: 1 };
 
@@ -363,19 +428,40 @@ export class MapEngine implements MotorGeo {
   private currentsOn = false;
 
   // camadas vetoriais
-  private fronteiras: THREE.LineSegments | null = null;
+  /**
+   * AS FRONTEIRAS EM PIRÂMIDE, as mesmas do globo (src/fronteiras.ts). Antes
+   * era uma coleção única de países em 110m: sem estados, e quilômetros fora
+   * da costa assim que se aproximava.
+   */
+  private fronteiras: FronteirasGlobo | null = null;
+  /** as estradas do OpenStreetMap; ver src/estradas.ts */
+  private estradas: FronteirasGlobo | null = null;
+  /** as ÁREAS do OpenStreetMap; mesmo tile do globo, ver src/areasGlobo.ts */
+  private areas: AreasGlobo | null = null;
+  private areasOn = true;
+  /** O campo do GFS que a pirâmide de imagem está mostrando, quando é campo. */
+  private campoEmTiles: CampoEmTiles | null = null;
+  /** O que o painel de referências deixou na tela (src/referencias.ts). */
+  private referencias: EstadoDeReferencias = REFERENCIAS_PADRAO;
   private isobaras: THREE.LineSegments | null = null;
   private isobarData: IsobarSet | null = null;
   private isobarsOn = false;
 
   private pontos: THREE.Points | null = null;
-  private aneis: THREE.Points | null = null;
+  /** os marcadores de ocorrência, com glifo por fenômeno (src/marcadores) */
+  private marcadores: THREE.Points | null = null;
   private marcador: THREE.Points | null = null;
 
   private rawQuakes: Quake[] = [];
   private rawFires: Fire[] = [];
   private rawOpenAQ: any[] = [];
   private rawHospitals: any[] = [];
+  // PARIDADE COM O GLOBO: estações e ciclones existiam só lá.
+  private rawEstacoes: any[] = [];
+  private rawCiclones: any[] = [];
+  private rawExtremos: any[] = [];
+  /** a lista desenhada, para diagnóstico */
+  private marcas: Marcador[] = [];
   private clickTarget: { lat: number; lng: number } | null = null;
 
   private clickFn: ((lat: number, lng: number) => void) | null = null;
@@ -392,12 +478,16 @@ export class MapEngine implements MotorGeo {
   // ------------------------------------------------------------------ ciclo
 
   mount(container: HTMLElement) {
-    this.container = container;
 
-    const rnd = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    rnd.setClearColor(0x04060a, 1);
+    // RENDERER PERMANENTE DA SUPERFÍCIE "mapa". (E6.1)
+    //
+    // Era `new THREE.WebGLRenderer(...)` aqui, e isto roda a cada `mount` --
+    // ou seja, a cada troca entre globo e mapa em `GlobeViewport`, que
+    // constrói um motor novo. Cada troca gastava um contexto WebGL do
+    // orçamento da aba, e o navegador nega por volta do décimo sexto.
     this.baseDpr = window.devicePixelRatio || 1;
-    rnd.setPixelRatio(Math.min(this.baseDpr, TIERS[this.perf.tier].dpr));
+    const rnd = tomarRenderizador(this, 'mapa', { alpha: true, corDeFundo: 0x04060a,
+      pixelRatio: Math.min(this.baseDpr, TIERS[this.perf.tier].dpr) });
     rnd.domElement.style.display = "block";
     rnd.domElement.style.width = "100%";
     rnd.domElement.style.height = "100%";
@@ -412,6 +502,7 @@ export class MapEngine implements MotorGeo {
     });
 
     this.criarBase();
+    this.atualizarBase();
     this.criarNoite();
 
     const medir = () => {
@@ -430,7 +521,7 @@ export class MapEngine implements MotorGeo {
 
     this.ligarGestos(rnd.domElement);
     this.aplicarSol();
-    void this.carregarFronteiras();
+    this.carregarFronteiras();
     this.loop();
   }
 
@@ -438,6 +529,16 @@ export class MapEngine implements MotorGeo {
     let prev = 0;
     const passo = (t: number) => {
       if (this.disposed) return;
+
+      // SUPERFÍCIE COBERTA NÃO DESENHA. (E6.2/E6.6)
+      //
+      // O painel do bloco abre por cima do mapa e o cobre inteiro. Sem esta
+      // pergunta, o mapa continuava desenhando sessenta quadros por segundo de
+      // uma imagem que ninguém vê -- disputando a MESMA placa com a superfície
+      // que está na frente. O laço continua vivo para não perder gestos e para
+      // voltar sem recarregar nada.
+      if (!deveDesenhar('mapa')) { this.raf = requestAnimationFrame(passo); return; }
+
       this.perf.begin();
       const dt = prev ? Math.min((t - prev) / 1000, 0.05) : 0;
       prev = t;
@@ -454,6 +555,12 @@ export class MapEngine implements MotorGeo {
         this.imgFade = Math.min(1, this.imgFade + dt * 2.5);
         this.imagem.material.uniforms.uFade.value = this.imgFade;
       }
+
+      // A ENTRADA DOS TILES, a mesma do globo (src/piramideGlobo.ts): o tile
+      // sobe de transparente a opaco por cima do nível grosso, em vez de
+      // aparecer inteiro num quadro. Sem isto, durante o zoom a tela vira um
+      // mosaico de quadrados nítidos e borrados.
+      this.entrarTiles(dt);
 
       // GPU CEDIDA AO MODELO DE LINGUAGEM.
       //
@@ -484,13 +591,16 @@ export class MapEngine implements MotorGeo {
         if (this.correntes) this.correntes.material.uniforms.uMap.value = this.currentGPU.texture;
       }
 
-      if (this.aneis) {
-        (this.aneis.material as THREE.ShaderMaterial).uniforms.uTempo.value = this.relogio;
+      // Os glifos animam: o sismo pulsa, o ciclone gira, o fogo tremula. O
+      // relógio é o mesmo do resto da cena.
+      if (this.marcadores) {
+        (this.marcadores.material as THREE.ShaderMaterial).uniforms.uTempo.value = this.relogio;
       }
 
       if (this.renderer) this.renderer.render(this.scene, this.camera);
       this.perf.end(t, this.renderer ?? undefined);
       if (this.statsFn) this.statsFn(this.perf.stats);
+      contarQuadro('mapa');
       this.raf = requestAnimationFrame(passo);
     };
     this.raf = requestAnimationFrame(passo);
@@ -516,8 +626,17 @@ export class MapEngine implements MotorGeo {
     // incham se for em pixel puro. A escala amarra ao tamanho do pixel: um
     // sismo tem o mesmo peso visual perto e longe.
     const escala = Math.min(3, Math.max(0.55, 90 / gh));
-    for (const p of [this.pontos, this.aneis, this.marcador]) {
+    for (const p of [this.pontos, this.marcador]) {
       if (p) (p.material as THREE.ShaderMaterial).uniforms.uEscala.value = escala;
+    }
+    // OS MARCADORES NÃO ENTRAM NESSA ESCALA, e a razão é que eles já são
+    // medidos em PIXELS -- o glifo tem tamanho de tela por definição. Aplicar
+    // a escala do zoom os inflava: um ciclone de 72 px virava 216 px ao
+    // aproximar, tapando a costa que ele deveria situar (captura de
+    // 23/09/2026). O que entra aqui é só a densidade de tela.
+    if (this.marcadores) {
+      (this.marcadores.material as THREE.ShaderMaterial).uniforms.uEscala.value =
+        this.renderer?.getPixelRatio() ?? 1;
     }
 
     this.agendarAssentamento();
@@ -538,6 +657,8 @@ export class MapEngine implements MotorGeo {
       this.assentar = null;
       if (this.disposed) return;
       this.atualizarTiles();
+      this.atualizarBase();
+      this.atualizarFronteiras();
       this.atualizarJanelaVento();
       if (this.relevoOn) void this.atualizarRelevo();
     }, 180);
@@ -562,7 +683,21 @@ export class MapEngine implements MotorGeo {
     if (!mudouBastante(this.janelaVento, nova)) return;
 
     this.janelaVento = nova;
-    this.windGPU.setJanela(nova.x, nova.y, nova.w, nova.h);
+
+    // A JANELA VAI PARA OS DOIS LADOS: a simulacao E o plano que a exibe.
+    // Faltava o segundo, e por isso a textura de rastro vinha sendo esticada
+    // pelo mundo inteiro. Ver o comentario do uJanela em VENTO_FRAG.
+    for (const par of [
+      [this.windGPU, this.vento] as const,
+      [this.currentGPU, this.correntes] as const,
+    ]) {
+      const [gpu, camada] = par;
+      if (!gpu) continue;
+      gpu.setJanela(nova.x, nova.y, nova.w, nova.h);
+      gpu.escalaPonto = 1;
+      const u = camada?.material.uniforms.uJanela;
+      if (u) (u.value as THREE.Vector4).set(nova.x, nova.y, nova.w, nova.h);
+    }
 
     // O TAMANHO DO PONTO NÃO DEPENDE MAIS DO ZOOM.
     //
@@ -571,7 +706,7 @@ export class MapEngine implements MotorGeo {
     // do mundo inteiro sendo ampliada 17 vezes — a janela resolveu na raiz, e
     // manter o encolhimento passou a ser justamente o contrário do que se quer:
     // a partícula tem que ter a mesma cara em qualquer zoom.
-    this.windGPU.escalaPonto = 1;
+    // (o escalaPonto de fato e aplicado no laco acima, para os dois campos)
   }
 
   flyTo(lat: number, lng: number, altitude?: number) {
@@ -579,25 +714,26 @@ export class MapEngine implements MotorGeo {
     this.vista.lng = enrolarLng(lng);
     // O globo recebe `altitude` em raios; aqui o análogo é a altura em graus.
     // 1.6 (o padrão de lá) vira uma vista regional de ~28°.
-    if (altitude != null) this.vista.alturaGraus = Math.min(180, Math.max(2, altitude * 17.5));
+    if (altitude != null) this.vista.alturaGraus = Math.min(180, Math.max(ALTURA_MIN, altitude * 17.5));
     this.ajustarCamera();
   }
 
   // ----------------------------------------------------------------- gestos
 
   private ligarGestos(el: HTMLElement) {
+    const ouvir = ouvinteCom(el, this.ouvintes.signal);
     let arrastando = false;
     let px = 0, py = 0, andou = 0;
     let id = -1;
 
-    el.addEventListener("pointerdown", (e) => {
+    ouvir("pointerdown", (e) => {
       if (e.button !== 0) return;
       arrastando = true; andou = 0;
       px = e.clientX; py = e.clientY; id = e.pointerId;
       el.setPointerCapture(id);
     });
 
-    el.addEventListener("pointermove", (e) => {
+    ouvir("pointermove", (e) => {
       // A COORDENADA SOB O PONTEIRO sai ANTES do retorno por não estar
       // arrastando. No mapa plano ela é barata — `daTela` é uma conta de
       // proporção, sem raio nem esfera — e ela precisa continuar valendo
@@ -640,9 +776,9 @@ export class MapEngine implements MotorGeo {
       const g = daTela(e.clientX - r.left, e.clientY - r.top, this.largura, this.altura, this.vista);
       this.clickFn?.(g.lat, g.lng);
     };
-    el.addEventListener("pointerup", soltar);
-    el.addEventListener("pointercancel", () => { arrastando = false; });
-    el.addEventListener("pointerleave", () => {
+    ouvir("pointerup", soltar);
+    ouvir("pointercancel", () => { arrastando = false; });
+    ouvir("pointerleave", () => {
       this.hoverFn?.(null);
       el.style.cursor = "";
     });
@@ -650,7 +786,7 @@ export class MapEngine implements MotorGeo {
     // O MESMO SEGUNDO VERBO DO GLOBO. Uma interação que existe num motor e não
     // no outro é pior que não existir em nenhum: a pessoa aprende o gesto e
     // ele falha metade das vezes, sem explicação.
-    el.addEventListener("dblclick", (e) => {
+    ouvir("dblclick", (e) => {
       const r = el.getBoundingClientRect();
       const g = daTela(e.clientX - r.left, e.clientY - r.top, this.largura, this.altura, this.vista);
       // NÃO passa por `flyTo`: aquele método recebe altitude em RAIOS de globo
@@ -659,11 +795,11 @@ export class MapEngine implements MotorGeo {
       // inteiro a cada duplo clique.
       this.vista.lat = g.lat;
       this.vista.lng = enrolarLng(g.lng);
-      this.vista.alturaGraus = Math.max(2, this.vista.alturaGraus * 0.5);
+      this.vista.alturaGraus = Math.max(ALTURA_MIN, this.vista.alturaGraus * 0.5);
       this.ajustarCamera();
     });
 
-    el.addEventListener("wheel", (e) => {
+    ouvir("wheel", (e) => {
       e.preventDefault();
       const r = el.getBoundingClientRect();
       const antes = daTela(e.clientX - r.left, e.clientY - r.top, this.largura, this.altura, this.vista);
@@ -742,16 +878,21 @@ export class MapEngine implements MotorGeo {
   }
 
   /**
-   * DOIS CAMINHOS, e a diferença não é arbitrária.
+   * TUDO POR TILES DESDE 15/10/2026.
    *
-   * Camadas do GIBS (`sst`, `MODIS_...`) vêm por TILES: o servidor recorta a
-   * região pedida e a resolução acompanha o zoom. Campos do GFS chegam como
-   * URL pronta (`/api/fields/...`) e são uma imagem global calculada de uma
-   * vez — não há pirâmide do outro lado para pedir, e recortá-los não
-   * acrescentaria detalhe nenhum, porque a grade de origem é de 0,25°.
+   * Camadas do GIBS (`sst`, `MODIS_...`) vêm por tiles: o servidor recorta a
+   * região pedida e a resolução acompanha o zoom. Os campos do GFS iam como
+   * UMA imagem global, com o argumento de que recortá-los não acrescentaria
+   * detalhe -- a grade é de 0,25°. O detalhe do DADO não muda, de fato; o que
+   * muda é onde a COR é decidida. Na imagem global a borda de uma classe
+   * (chuva, WBGT) é decidida por célula de 28 km e esticada pela GPU, e de
+   * perto vira escada borrada. No tile ela é decidida no pixel, sobre o valor
+   * interpolado (server/campoTiles.js), e a grade é baixada UMA vez no
+   * servidor -- os tiles não gastam cota.
    *
-   * Tratar os dois igual seria gastar 12 requisições para reconstruir a mesma
-   * imagem que uma requisição já entrega.
+   * A URL pronta (`/api/fields/...`) continua sendo o contrato com o painel;
+   * src/campoTiles.ts a lê. Uma URL que não seja de campo ainda vai como
+   * imagem única.
    */
   setImagery(id: string | null, date: Date, opacity = 0.9) {
     this.imgToken++;
@@ -762,6 +903,19 @@ export class MapEngine implements MotorGeo {
       this.imgFade = 0;
       this.camadaTile = null;
       this.limparTiles();
+      return;
+    }
+
+    const campo = lerUrlDeCampo(id);
+    if (campo) {
+      this.imagem?.visivel(false);
+      const nova = `campo:${chaveDoCampo(campo)}`;
+      if (nova !== this.camadaTile) {
+        this.camadaTile = nova;
+        this.campoEmTiles = campo;
+        this.limparTiles();
+      }
+      this.atualizarTiles();
       return;
     }
 
@@ -831,12 +985,16 @@ export class MapEngine implements MotorGeo {
     const gw = larguraGraus(this.vista.alturaGraus, aspecto);
     const meia = this.vista.alturaGraus / 2;
 
+    const ehCampo = this.camadaTile.startsWith("campo:");
     const { z, lista } = planoDeTiles(
       this.vista.lng - gw / 2, this.vista.lat - meia,
       this.vista.lng + gw / 2, this.vista.lat + meia,
-      gw, this.largura, this.renderer?.getPixelRatio() ?? 1,
+      gw, this.largura, this.renderer?.getPixelRatio() ?? 1, ehCampo ? FONTE_CAMPO : undefined,
     );
-    const alvo = [...tilesEm(-180, -90, 180, 90, 0), ...lista];
+    // Degraus de reserva sobre a vista: seguram a borda num arrasto (ver
+    // tilesDeReserva em src/tiles.ts).
+    const reserva = tilesDeReserva(this.vista.lng - gw / 2, this.vista.lat - meia, this.vista.lng + gw / 2, this.vista.lat + meia, z);
+    const alvo = [...tilesEm(-180, -90, 180, 90, 0), ...reserva, ...lista];
 
     const querido = new Set(alvo.map((t) => t.chave));
     for (const t of alvo) if (!this.tiles.has(t.chave)) this.pedirTile(t);
@@ -879,13 +1037,130 @@ export class MapEngine implements MotorGeo {
     const item: ItemTile = { z: t.z, malhas, material: mat, tex: null };
     this.tiles.set(t.chave, item);
 
-    this.carregarTextura(`/api/tile/${id}/${t.z}/${t.y}/${t.x}?date=${dia}`, (tex) => {
+    const url = camada.startsWith("campo:") && this.campoEmTiles
+      ? urlDoTileDeCampo(this.campoEmTiles, t)
+      : `/api/tile/${id}/${t.z}/${t.y}/${t.x}?date=${dia}`;
+    this.carregarTextura(url, (tex) => {
       if (this.tiles.get(t.chave) !== item || camada !== this.camadaTile) { tex.dispose(); return; }
       item.tex = tex;
       mat.uniforms.uMap.value = tex;
-      mat.uniforms.uFade.value = 1;
       for (const m of item.malhas) m.visible = true;
     });
+  }
+
+  // -------------------------------------------------------- mapa de base
+
+  /**
+   * A pirâmide do mapa de base. Mesma política da pirâmide de imagem (nível 0
+   * sempre, nível anterior até o novo chegar), outra fonte: 256 px e nível 13.
+   * Não depende de camada escolhida -- a base existe sempre.
+   */
+  private atualizarBase() {
+    const aspecto = this.largura / Math.max(1, this.altura);
+    const gw = larguraGraus(this.vista.alturaGraus, aspecto);
+    const meia = this.vista.alturaGraus / 2;
+    const { z, lista } = planoDeTiles(
+      this.vista.lng - gw / 2, this.vista.lat - meia,
+      this.vista.lng + gw / 2, this.vista.lat + meia,
+      gw, this.largura, this.renderer?.getPixelRatio() ?? 1, BASE_FONTE,
+    );
+    const reserva = tilesDeReserva(this.vista.lng - gw / 2, this.vista.lat - meia, this.vista.lng + gw / 2, this.vista.lat + meia, z);
+    const alvo = [...tilesEm(-180, -90, 180, 90, 0), ...reserva, ...lista];
+    const querido = new Set(alvo.map((t) => t.chave));
+    for (const t of alvo) if (!this.tilesBase.has(t.chave)) this.pedirTileBase(t);
+    // O nível grosso segura a imagem enquanto o fino não terminou de entrar.
+    const novoPronto = alvo.filter((t) => t.z === z)
+      .every((t) => { const i = this.tilesBase.get(t.chave); return !!i?.tex && (i.entrada ?? 0) >= 1; });
+    const guardar = new Set([0, z, this.nivelBaseAnterior]);
+    for (const [chave, item] of this.tilesBase) {
+      if (querido.has(chave)) continue;
+      if (guardar.has(item.z) && item.z !== z) continue;
+      if (!novoPronto && item.z < z) continue;
+      this.descartarDe(this.tilesBase, chave);
+    }
+    if (z !== this.nivelBase) { this.nivelBaseAnterior = this.nivelBase; this.nivelBase = z; }
+    this.baseCompleta = novoPronto;
+    this.aplicarVisibilidadeDaBase();
+  }
+
+  /**
+   * A RESERVA PARA DE DESENHAR QUANDO O NÍVEL ATUAL ESTÁ INTEIRO.
+   *
+   * O mesmo defeito e a mesma correção do globo (ver aplicarVisibilidade em
+   * src/piramideGlobo.ts), e aqui o desperdício é MAIOR: no plano cada tile
+   * tem três cópias (o mundo que se repete, ver COPIAS), então os dois tiles
+   * do nível 0 são seis malhas de tela cheia desenhadas por baixo de uma
+   * camada que já as cobre inteiras. Os tiles continuam VIVOS: o que se
+   * economiza é desenho, não memória.
+   */
+  private aplicarVisibilidadeDaBase() {
+    const z = this.nivelBase;
+    for (const item of this.tilesBase.values()) {
+      const reserva = item.z !== z;
+      const mostrar = !!item.tex && (!reserva || !this.baseCompleta);
+      for (const m of item.malhas) m.visible = mostrar;
+    }
+  }
+
+  private pedirTileBase(t: Tile) {
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uMap: { value: null }, uOpacity: { value: 1 }, uFade: { value: 0 },
+        uNormal: { value: null }, uTemNormal: { value: 0 }, uForca: { value: 2.2 } },
+      vertexShader: PLANO_VERT, fragmentShader: BASE_RELEVO_FRAG,
+      // Transparente porque ENTRA: ver entrarTiles.
+      transparent: true, depthWrite: false, depthTest: false,
+    });
+    const lado = t.leste - t.oeste;
+    const malhas = COPIAS.map((dx) => {
+      const m = new THREE.Mesh(this.geoTile, mat);
+      m.scale.set(lado, t.norte - t.sul, 1);
+      m.position.set((t.oeste + t.leste) / 2 + dx, (t.sul + t.norte) / 2, 0.5);
+      // Entre a textura única (0) e a noite (1): o nível fino por cima do grosso.
+      m.renderOrder = 0.1 + t.z * 0.05;
+      m.visible = false;
+      this.scene.add(m);
+      return m;
+    });
+    const item: ItemTile = { z: t.z, malhas, material: mat, tex: null };
+    this.tilesBase.set(t.chave, item);
+    this.carregarTextura(urlDaBase(t), (tex) => {
+      if (this.tilesBase.get(t.chave) !== item) { tex.dispose(); return; }
+      item.tex = tex;
+      mat.uniforms.uMap.value = tex;
+      // NAO E `visible = true` DIRETO: um tile de reserva que chega depois
+      // do nivel atual ficar completo nao deve voltar a desenhar.
+      this.aplicarVisibilidadeDaBase();
+    });
+    // O RELEVO VEM DEPOIS, numa fila de duas por vez (ver src/mapaBase.ts):
+    // ele é melhoria, e a imagem não pode esperar por ele.
+    if (t.z >= NIVEL_MINIMO_DA_NORMAL) {
+      pedirNormal(t, () => this.tilesBase.get(t.chave) === item, (nm) => {
+        item.normal = nm;
+        mat.uniforms.uNormal.value = nm;
+        mat.uniforms.uTemNormal.value = 1;
+      });
+    }
+  }
+
+  /** Avança a entrada dos tiles das duas pirâmides (base e imagem). */
+  private entrarTiles(dt: number) {
+    for (const mapa of [this.tilesBase, this.tiles]) {
+      for (const item of mapa.values()) {
+        if (!item.tex || (item.entrada ?? 0) >= 1) continue;
+        item.entrada = avancarEntrada(item.entrada ?? 0, dt);
+        item.material.uniforms.uFade.value = item.entrada;
+      }
+    }
+  }
+
+  private descartarDe(mapa: Map<string, ItemTile>, chave: string) {
+    const item = mapa.get(chave);
+    if (!item) return;
+    for (const m of item.malhas) this.scene.remove(m);
+    item.material.dispose();
+    item.tex?.dispose();
+    item.normal?.dispose();
+    mapa.delete(chave);
   }
 
   private descartarTile(chave: string) {
@@ -923,7 +1198,10 @@ export class MapEngine implements MotorGeo {
       if (this.windGrid) this.windGPU.setField(this.windGrid);
 
       const mat = new THREE.ShaderMaterial({
-        uniforms: { uMap: { value: this.windGPU.texture }, uOpacity: { value: 0.85 } },
+        uniforms: {
+          uMap: { value: this.windGPU.texture }, uOpacity: { value: this.opacidadeVento },
+          uJanela: { value: new THREE.Vector4(this.janelaVento.x, this.janelaVento.y, this.janelaVento.w, this.janelaVento.h) },
+        },
         vertexShader: PLANO_VERT, fragmentShader: VENTO_FRAG,
         transparent: true, depthWrite: false, depthTest: false,
       });
@@ -931,6 +1209,59 @@ export class MapEngine implements MotorGeo {
     }
     this.vento.visivel(!!this.windGrid);
   }
+
+  // ---------------------------------------------------------------------------
+  // PARIDADE COM O GLOBO (23/09/2026)
+  // ---------------------------------------------------------------------------
+  // Estes controles existiam só no globo, e o painel os oferecia nos dois modos
+  // -- no mapa plano eles simplesmente não faziam nada. Um controle que não faz
+  // nada é pior que um controle ausente: ele afirma uma capacidade.
+
+  /**
+   * A sobreposição térmica é a MESMA imagem do globo: a camada `temperature`
+   * do GIBS com 85% de opacidade. Não é uma segunda regra; é a mesma chamada.
+   */
+  setThermalOverlay(on: boolean, date: Date) {
+    if (!on) { this.setImagery(null, date); return; }
+    this.setImagery("temperature", date, 0.85);
+  }
+
+  /**
+   * Opacidade do escoamento. O valor pedido fica guardado à parte do que vai
+   * para o shader, como no globo: assim uma transição futura (fade de entrada,
+   * modo análise) não sobrescreve a preferência de quem mexeu no controle.
+   */
+  setWindOpacity(v: number) {
+    this.opacidadeVento = Math.max(0, Math.min(1, v));
+    if (this.vento) this.vento.material.uniforms.uOpacity.value = this.opacidadeVento;
+  }
+
+  /** Velocidade das partículas (multiplicador do passo de integração). */
+  setWindSpeed(v: number) { if (this.windGPU) this.windGPU.speed = v; }
+
+  /** Comprimento do rastro: quanto do quadro anterior sobrevive. */
+  setWindTrail(v: number) { if (this.windGPU) this.windGPU.fade = v; }
+
+  /**
+   * Dois quadros de vento e a fração entre eles -- é o que permite o player
+   * interpolar entre horas sem recarregar a grade.
+   */
+  setWindFrames(
+    a: { key: string; grid: WindGrid } | null,
+    b: { key: string; grid: WindGrid } | null,
+    mix: number,
+  ) {
+    this.windGrid = a?.grid ?? null;
+    this.windGPU?.setFrames(
+      a ? { key: a.key, field: a.grid } : null,
+      b ? { key: b.key, field: b.grid } : null,
+      mix,
+    );
+    this.vento?.visivel(this.windOn && !!a);
+  }
+
+  /** Só move a fração entre os dois quadros já carregados. */
+  setWindMix(mix: number) { this.windGPU?.setMix(mix); }
 
   setWindDensity(frac: number) {
     this.densidadeVento = Math.max(0.1, Math.min(1, frac));
@@ -967,7 +1298,10 @@ export class MapEngine implements MotorGeo {
     if (this.currentGrid) this.currentGPU.setField(this.currentGrid, "hycom");
 
     const mat = new THREE.ShaderMaterial({
-      uniforms: { uMap: { value: this.currentGPU.texture }, uOpacity: { value: 0.7 } },
+      uniforms: {
+        uMap: { value: this.currentGPU.texture }, uOpacity: { value: 0.7 },
+        uJanela: { value: new THREE.Vector4(this.janelaVento.x, this.janelaVento.y, this.janelaVento.w, this.janelaVento.h) },
+      },
       vertexShader: PLANO_VERT, fragmentShader: VENTO_FRAG,
       transparent: true, depthWrite: false, depthTest: false,
     });
@@ -1052,7 +1386,7 @@ export class MapEngine implements MotorGeo {
       // Um buraco de cobertura deixa o quadrado preto, que decodifica para
       // -32.768 m. É absurdo o bastante para não ser confundido com dado.
       im.onerror = () => pronto();
-      im.src = `/api/terrain/${t.z}/${t.y}/${t.x}`;
+      im.src = urlDoTerreno(t.z, t.y, t.x);
     });
 
     await Promise.all(lista.map(carregar));
@@ -1150,39 +1484,65 @@ export class MapEngine implements MotorGeo {
     }
   }
 
-  private async carregarFronteiras() {
-    try {
-      const r = await fetch("/api/boundaries?level=0");
-      if (!r.ok || this.disposed) return;
-      const gj = await r.json();
-      if (this.disposed) return;
+  private carregarFronteiras() {
+    this.fronteiras = new FronteirasGlobo(this.scene, { raio: 1, tetoVivos: 120,
+      // renderOrder 6: o mesmo lugar da camada antiga, acima das imagens.
+      plano: { copias: COPIAS, z: 6, ordem: 6 } });
+    this.fronteiras.onAviso((m) => this.noticeFn?.(m ? `mapa 2D: ${m}` : null));
+    this.estradas = new FronteirasGlobo(this.scene, { raio: 1, tetoVivos: 60, url: urlDasEstradas,
+      peso: PESO_ESTRADAS, fonte: FONTE_ESTRADAS, nivelMin: NIVEL_MIN_ESTRADAS, piso: false,
+      // abaixo das fronteiras (6) e acima das imagens
+      plano: { copias: COPIAS, z: 5.5, ordem: 5.5 } });
+    this.estradas.onAviso((m) => this.noticeFn?.(m ? `estradas: ${m}` : null));
+    // A ÁREA fica ABAIXO das estradas (5,5) e das fronteiras (6), e acima das
+    // imagens: o preenchimento é translúcido, e com ele por cima a rodovia
+    // ficaria tingida da cor do parque que ela atravessa.
+    this.areas = new AreasGlobo(this.scene, { raio: 1, elevacao: 1, tetoVivos: 70,
+      plano: { copias: COPIAS, z: 5.2, ordem: 5.2 } });
+    this.areas.onAviso((m) => this.noticeFn?.(m ? `áreas: ${m}` : null));
+    this.areas.definirVisivel(this.areasOn);
+    this.aplicarReferencias();
+    this.atualizarFronteiras();
+  }
 
-      const pos: number[] = [];
-      for (const f of (gj.features ?? [])) {
-        const g = f?.geometry;
-        if (!g) continue;
-        const poligonos = g.type === "Polygon" ? [g.coordinates]
-          : g.type === "MultiPolygon" ? g.coordinates : [];
-        for (const poly of poligonos) {
-          for (const anel of poly) {
-            for (let i = 0; i < anel.length - 1; i++) {
-              this.emitir(pos, anel[i][0], anel[i][1], anel[i + 1][0], anel[i + 1][1], 6);
-            }
-          }
-        }
-      }
-      if (!pos.length || this.disposed) return;
+  private atualizarFronteiras() {
+    if (!this.fronteiras) return;
+    const aspecto = this.largura / Math.max(1, this.altura);
+    const gw = larguraGraus(this.vista.alturaGraus, aspecto);
+    const meia = this.vista.alturaGraus / 2;
+    const janela = {
+      lngOeste: this.vista.lng - gw / 2, lngLeste: this.vista.lng + gw / 2,
+      latSul: Math.max(-90, this.vista.lat - meia), latNorte: Math.min(90, this.vista.lat + meia),
+      larguraGraus: gw,
+    };
+    const dpr = this.renderer?.getPixelRatio() ?? 1;
+    this.fronteiras.atualizar(janela, this.largura, dpr);
+    this.estradas?.atualizar(janela, this.largura, dpr);
+    if (this.areasOn) this.areas?.atualizar(janela, this.largura, dpr);
+  }
 
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-      this.fronteiras = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
-        color: 0xffffff, transparent: true, opacity: 0.55, depthTest: false,
-      }));
-      this.fronteiras.renderOrder = 6;
-      this.scene.add(this.fronteiras);
-    } catch {
-      this.noticeFn?.("fronteiras indisponíveis no mapa 2D");
-    }
+  /** As referências do mapa, uma a uma: a mesma tabela do globo (src/referencias.ts). */
+  setReferencias(e: EstadoDeReferencias) {
+    this.referencias = e;
+    this.aplicarReferencias();
+  }
+
+  private aplicarReferencias() {
+    const e = this.referencias;
+    this.fronteiras?.definirClassesOcultas(fronteirasOcultas(e));
+    this.estradas?.definirClassesOcultas(viasOcultas(e));
+    this.areas?.definirClassesOcultas(areasOcultas(e));
+  }
+
+  /** Liga ou desliga a camada de área. Desligada, ela também para de pedir tile. */
+  setAreas(on: boolean) {
+    this.areasOn = on;
+    this.areas?.definirVisivel(on);
+  }
+
+  /** O que existe neste ponto, segundo a camada de área: do específico ao amplo. */
+  areaNoPonto(lat: number, lng: number) {
+    return this.areas?.noPonto(lat, lng) ?? [];
   }
 
   setIsobars(data: IsobarSet | null) {
@@ -1248,53 +1608,60 @@ export class MapEngine implements MotorGeo {
   get firesDrawn() { return this.rawFires.length; }
   setOpenAQ(list: unknown[]) { this.rawOpenAQ = (list as any[]) || []; this.refazerPontos(); }
   setHospitals(list: unknown[]) { this.rawHospitals = (list as any[]) || []; this.refazerPontos(); }
+  // PARIDADE COM O GLOBO (23/09/2026): as duas existiam só lá, e a régua
+  // prometia camadas que o mapa plano não desenhava.
+  setEstacoes(list: unknown[]) { this.rawEstacoes = (list as any[]) || []; this.refazerPontos(); }
+  /**
+   * OS EXTREMOS DO CAMPO (máximo, mínimo, sela).
+   *
+   * No globo eles são pinos espetados na malha 3D levantada. Aqui não há
+   * relevo onde espetar, então viram marcador -- com as MESMAS cores, que
+   * moram em `src/marcadores/glifos.ts` para as duas telas não divergirem.
+   */
+  setExtremos(pontos: unknown[]) { this.rawExtremos = (pontos as any[]) || []; this.refazerPontos(); }
+  setCiclones(list: unknown[]) { this.rawCiclones = (list as any[]) || []; this.refazerPontos(); }
 
   setClickMarker(lat: number | null, lng: number | null) {
     this.clickTarget = lat != null && lng != null ? { lat, lng } : null;
     this.refazerPontos();
   }
 
+  /**
+   * OS MARCADORES DE OCORRÊNCIA.
+   *
+   * A regra de cor e tamanho vem de `src/marcadores/glifos.ts` -- a mesma do
+   * globo e da legenda da régua. Aqui só se traduz a lista em atributos.
+   *
+   * O disco e o anel pulsante que havia antes sumiram: o glifo do sismo já traz
+   * o pulso, e o disco não dizia que fenômeno era.
+   */
   private refazerPontos() {
-    const pos: number[] = [], cor: number[] = [], tam: number[] = [];
-    const aPos: number[] = [], aCor: number[] = [], aTam: number[] = [],
-          aFase: number[] = [], aPer: number[] = [];
-
-    const push = (lng: number, lat: number, z: number, rgb: [number, number, number], t: number) => {
-      for (const dx of COPIAS) {
-        pos.push(lng + dx, lat, z);
-        cor.push(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255);
-        tam.push(t);
-      }
-    };
-
-    for (const q of this.rawQuakes) {
-      const k = Math.max(0, Math.min(1, (q.mag - 4) / 4));
-      const rgb: [number, number, number] = k > 0.5 ? [239, 68, 68] : [249, 115, 22];
-      push(q.lng, q.lat, 9, rgb, 5 + k * 9);
-      for (const dx of COPIAS) {
-        aPos.push(q.lng + dx, q.lat, 8);
-        aCor.push(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255);
-        aTam.push(22 + k * 60);
-        aFase.push((q.lat + q.lng) % 1);          // dessincroniza os anéis
-        aPer.push(2.6 - k * 1.4);
-      }
-    }
-
-    for (const f of this.rawFires) {
-      const k = Math.min(1, Math.log10(1 + Math.max(0, f.frp)) / 3.2);
-      push(f.lng, f.lat, 9, brasa(k) as [number, number, number], 3 + k * 7);
-    }
+    const marcas: Marcador[] = [];
+    for (const q of this.rawQuakes) marcas.push(marcadorDeSismo(q));
+    for (const f of this.rawFires) marcas.push(marcadorDeFoco(f));
     for (const e of this.rawOpenAQ) {
       if (!Number.isFinite(e?.lat) || !Number.isFinite(e?.lng)) continue;
-      push(e.lng, e.lat, 9, [125, 211, 252], 5);
+      marcas.push(marcadorDeAr({ lat: e.lat, lng: e.lng, aqi: e.aqi ?? 0, nome: e.name ?? e.location ?? null }));
+    }
+    for (const c of this.rawCiclones) {
+      if (!Number.isFinite(c?.lat) || !Number.isFinite(c?.lng)) continue;
+      marcas.push(marcadorDeCiclone({ lat: c.lat, lng: c.lng, ventoNos: c.ventoNos ?? 0, nome: c.nome ?? null }));
+    }
+    for (const s of this.rawEstacoes) {
+      if (!Number.isFinite(s?.lat) || !Number.isFinite(s?.lng)) continue;
+      marcas.push(marcadorDeEstacao({ lat: s.lat, lng: s.lng, nome: s.nome ?? s.name ?? null }));
     }
     for (const h of this.rawHospitals) {
       if (!Number.isFinite(h?.lat) || !Number.isFinite(h?.lng)) continue;
-      push(h.lng, h.lat, 9, [248, 250, 252], 4);
+      marcas.push(marcadorDeHospital({ lat: h.lat, lng: h.lng, nome: h.nome ?? h.name ?? null }));
+    }
+    for (const e of this.rawExtremos) {
+      if (!Number.isFinite(e?.lat) || !Number.isFinite(e?.lng)) continue;
+      marcas.push(marcadorDeExtremo({ lat: e.lat, lng: e.lng, tipo: e.tipo, valor: e.valor }));
     }
 
-    this.pontos = this.trocarPontos(this.pontos, pos, cor, tam, PONTO_VERT, PONTO_FRAG, 9);
-    this.aneis = this.trocarAneis(aPos, aCor, aTam, aFase, aPer);
+    this.marcas = marcas;
+    this.marcadores = this.trocarMarcadores(marcas);
 
     // marcador do clique: um ponto só, no topo de tudo
     const mp: number[] = [], mc: number[] = [], mt: number[] = [];
@@ -1336,30 +1703,62 @@ export class MapEngine implements MotorGeo {
     return p;
   }
 
-  private trocarAneis(
-    pos: number[], cor: number[], tam: number[], fase: number[], per: number[],
-  ): THREE.Points | null {
-    if (this.aneis) {
-      this.scene.remove(this.aneis);
-      this.aneis.geometry.dispose();
-      (this.aneis.material as THREE.Material).dispose();
+  /**
+   * A camada de marcadores, refeita inteira a cada mudança.
+   *
+   * Uma chamada de desenho para todas as ocorrências: o tipo viaja como
+   * atributo e o shader escolhe o glifo. Antes eram duas camadas (discos e
+   * anéis) que só sabiam desenhar círculos.
+   *
+   * As cópias do mundo (`COPIAS`) existem porque o mapa plano se repete na
+   * longitude: sem elas, um ciclone sobre o antimeridiano apareceria de um
+   * lado só ao arrastar.
+   */
+  /** Quantos marcadores de cada tipo estão desenhados -- para medir, não adivinhar. */
+  marcadoresDesenhados() {
+    const por: Record<string, number> = {};
+    for (const m of this.marcas) por[m.tipo] = (por[m.tipo] ?? 0) + 1;
+    return { total: this.marcas.length, por };
+  }
+
+  private trocarMarcadores(marcas: Marcador[]): THREE.Points | null {
+    if (this.marcadores) {
+      this.scene.remove(this.marcadores);
+      this.marcadores.geometry.dispose();
+      (this.marcadores.material as THREE.Material).dispose();
     }
-    if (!pos.length) return null;
+    if (!marcas.length) return null;
+
+    const pos: number[] = [], cor: number[] = [], tam: number[] = [],
+          tipo: number[] = [], fase: number[] = [], fracao: number[] = [], giro: number[] = [];
+    for (const m of marcas) {
+      for (const dx of COPIAS) {
+        pos.push(m.lng + dx, m.lat, 9);
+        cor.push(m.cor[0], m.cor[1], m.cor[2]);
+        tam.push(m.tamanhoPx);
+        tipo.push(codigoDoTipo(m.tipo));
+        fase.push(m.fase);
+        fracao.push(m.fracao);
+        giro.push(giroDoCiclone(m.lat));
+      }
+    }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     geo.setAttribute("aCor", new THREE.Float32BufferAttribute(cor, 3));
     geo.setAttribute("aTam", new THREE.Float32BufferAttribute(tam, 1));
+    geo.setAttribute("aTipo", new THREE.Float32BufferAttribute(tipo, 1));
     geo.setAttribute("aFase", new THREE.Float32BufferAttribute(fase, 1));
-    geo.setAttribute("aPeriodo", new THREE.Float32BufferAttribute(per, 1));
+    geo.setAttribute("aFracao", new THREE.Float32BufferAttribute(fracao, 1));
+    geo.setAttribute("aGiro", new THREE.Float32BufferAttribute(giro, 1));
 
     const p = new THREE.Points(geo, new THREE.ShaderMaterial({
-      uniforms: { uEscala: { value: 1 }, uTempo: { value: 0 } },
-      vertexShader: ANEL_VERT, fragmentShader: ANEL_FRAG,
+      // uEsfera 0: no plano não existe lado de trás para esconder.
+      uniforms: { uEscala: { value: 1 }, uTempo: { value: 0 }, uEsfera: { value: 0 } },
+      vertexShader: MARCA_VERT, fragmentShader: MARCA_FRAG,
       transparent: true, depthWrite: false, depthTest: false,
-      blending: THREE.AdditiveBlending,
     }));
-    p.renderOrder = 8;
+    p.renderOrder = 9;
     this.scene.add(p);
     return p;
   }
@@ -1443,11 +1842,18 @@ export class MapEngine implements MotorGeo {
 
   dispose() {
     this.disposed = true;
+    this.ouvintes.abort();
     cancelAnimationFrame(this.raf);
     if (this.assentar != null) window.clearTimeout(this.assentar);
     this.limparTiles();
+    // Antes do percurso da cena: a camada marca-se descartada, e um tile que
+    // chegue depois disto não volta a entrar numa cena morta.
+    this.fronteiras?.dispose(); this.fronteiras = null;
+    this.estradas?.dispose(); this.estradas = null;
+    this.areas?.dispose(); this.areas = null;
     this.relevoTex?.dispose();
     this.relevoAmostra = null;
+    for (const chave of [...this.tilesBase.keys()]) this.descartarDe(this.tilesBase, chave);
     this.geoTile.dispose();
     this.ro?.disconnect();
     if (this.aoRedimensionar) window.removeEventListener("resize", this.aoRedimensionar);
@@ -1465,10 +1871,11 @@ export class MapEngine implements MotorGeo {
     });
     this.scene.clear();
 
-    const el = this.renderer?.domElement;
-    this.renderer?.dispose();
-    if (el && this.container?.contains(el)) this.container.removeChild(el);
+    // NÃO descarta o renderer: ele é permanente e volta na próxima montagem.
+    // `dispose()` aqui devolveria o contexto ao navegador de forma assíncrona e
+    // recriar custaria um contexto novo -- exatamente o que a E6.1 corrigiu.
+    // Os objetos da cena já foram descartados um a um acima.
+    devolverRenderizador(this, 'mapa');
     this.renderer = null;
-    this.container = null;
   }
 }

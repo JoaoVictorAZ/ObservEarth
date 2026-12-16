@@ -40,10 +40,11 @@
 // -----------------------------------------------------------------------------
 
 import * as THREE from "three";
-import { planoDeTiles, tilesEm, type Tile } from "./tiles.ts";
+import { planoDeTiles, tilesEm, type Tile, type FonteDeTiles } from "./tiles.ts";
 import type { JanelaVista } from "./calota.ts";
 import { ORDEM } from "./ordemDesenho.ts";
-import { buscarFronteiras, contarSegmentos, COSTA, PAIS, ESTADO, type Fronteiras } from "./fronteirasBin.ts";
+import { raioComprimido } from "./globo/cascas.ts";
+import { buscarFronteiras, COSTA, PAIS, ESTADO, type Fronteiras } from "./fronteirasBin.ts";
 
 /**
  * Peso de cada classe: [r, g, b] já multiplicado pela opacidade.
@@ -90,6 +91,35 @@ export interface OpcoesFronteiras {
   raio: number;
   /** quantos tiles ficam vivos ao mesmo tempo */
   tetoVivos?: number;
+  /**
+   * O MAPA PLANO usa a mesma pirâmide. (26/09/2026)
+   *
+   * Ele desenhava UMA coleção de países de 110m, baixada uma vez, simplificada
+   * a 0,05° -- sem estados e sem nível nenhum. Perto do chão a linha passava
+   * quilômetros fora da costa da imagem de 10 m, ou nem aparecia na vista: o
+   * relato "as boundaries não renderizam no mapa 2d". Com `plano`, os tiles
+   * são os mesmos do globo, projetados em graus (x = lng, y = lat), repetidos
+   * nas cópias do mundo do mapa.
+   */
+  plano?: { copias: readonly number[]; z: number; ordem: number };
+  /**
+   * OUTRAS LINHAS NA MESMA PIRÂMIDE: as estradas do OpenStreetMap. (27/09/2026)
+   *
+   * O formato binário é o mesmo (server/estradas.js escreve com o empacotador
+   * das fronteiras), então só mudam de onde vem o tile, o peso de cada classe,
+   * até que nível a fonte vai e a partir de que nível vale mostrar.
+   */
+  url?: (t: Tile) => string;
+  peso?: Record<number, [number, number, number]>;
+  fonte?: FonteDeTiles;
+  /** abaixo deste nível a camada não pede nem desenha nada */
+  nivelMin?: number;
+  /** o nível 0 como piso sempre carregado (fronteiras: sim; estradas: não) */
+  piso?: boolean;
+  /** raio relativo da linha no globo, por nível do tile; padrão 1,0025 (ver paraCena e globo/cascas.ts) */
+  elevacao?: number | ((z: number) => number);
+  /** renderOrder base no globo; padrão ORDEM.FRONTEIRAS */
+  ordem?: number;
 }
 
 export class FronteirasGlobo {
@@ -122,6 +152,12 @@ export class FronteirasGlobo {
   // assinatura é açúcar do TypeScript que o modo "strip-only" do Node recusa, e
   // com ele este arquivo não poderia ser carregado por um teste.
   private cena: THREE.Scene;
+  private plano: OpcoesFronteiras['plano'] | null;
+  private opc: OpcoesFronteiras;
+  /** A compressão das cascas perto do chão (globo/cascas.ts): base e fator atuais. */
+  private compressao = { eBase: 1, k: 1 };
+  /** Classes de linha escondidas pelo painel de referências (src/referencias.ts). */
+  private ocultas = new Set<number>();
 
   /** o material, exposto para o teste conferir a política de profundidade */
   get materialDaLinha(): THREE.LineBasicMaterial { return this.material; }
@@ -130,6 +166,8 @@ export class FronteirasGlobo {
     this.cena = cena;
     this.raio = opc.raio;
     this.tetoVivos = opc.tetoVivos ?? 90;
+    this.plano = opc.plano ?? null;
+    this.opc = opc;
 
     this.material = new THREE.LineBasicMaterial({
       vertexColors: true,
@@ -156,7 +194,9 @@ export class FronteirasGlobo {
       // descartada. Não há cintilação porque 0,25% de raio não é coplanar —
       // são 25 unidades de cena num globo de raio 100, com o buffer de
       // profundidade logarítmico que `tuneRenderer` já liga.
-      depthTest: true,
+      // No mapa plano não há face oculta, e as camadas raster de lá desenham
+      // sem teste de profundidade: quem ordena é renderOrder.
+      depthTest: !opc.plano,
 
       // A ESCRITA continua desligada: material transparente que escreve
       // profundidade recorta o que vem depois dele na ordem de desenho, e
@@ -198,8 +238,14 @@ export class FronteirasGlobo {
 
     const { z, lista } = planoDeTiles(
       vista.lngOeste, vista.latSul, vista.lngLeste, vista.latNorte,
-      vista.larguraGraus, larguraPx, dpr,
+      vista.larguraGraus, larguraPx, dpr, this.opc.fonte,
     );
+    // Longe demais para esta camada: nada pedido, nada na tela.
+    if (z < (this.opc.nivelMin ?? 0)) {
+      this.pedidoAtual = []; this.nivelAtual = z; this.nivelVisivel = -1;
+      for (const chave of [...this.tiles.keys()]) this.descartar(chave);
+      return;
+    }
 
     // O NÍVEL 0 CONTINUA CARREGADO, mas não mais VISÍVEL o tempo todo.
     //
@@ -207,7 +253,7 @@ export class FronteirasGlobo {
     // garante que a primeira pintura tenha contorno. O que mudou é que ele
     // deixou de ser desenhado por cima dos níveis finos. Ver
     // `aplicarVisibilidade`.
-    const piso = tilesEm(-180, -90, 180, 90, 0);
+    const piso = this.opc.piso === false ? [] : tilesEm(-180, -90, 180, 90, 0);
     const querido = new Set(lista.map((t) => t.chave));
     this.pedidoAtual = lista;
 
@@ -266,7 +312,7 @@ export class FronteirasGlobo {
 
     if (completo) this.nivelVisivel = z;
     // Primeira pintura: nada fechou ainda, e o piso é o que existe.
-    else if (this.nivelVisivel < 0) this.nivelVisivel = 0;
+    else if (this.nivelVisivel < 0 && this.opc.piso !== false) this.nivelVisivel = 0;
 
     this.aplicarVisibilidade();
   }
@@ -282,64 +328,16 @@ export class FronteirasGlobo {
     this.tiles.set(t.chave, item);
 
     try {
-      const fr = await buscarFronteiras(`/api/fronteiras/${t.z}/${t.y}/${t.x}`);
+      const fr = await buscarFronteiras(this.opc.url ? this.opc.url(t) : `/api/fronteiras/${t.z}/${t.y}/${t.x}`);
       item.fr = fr;
       // Três razões para descartar o que acabou de chegar, e todas acontecem:
       // a camada morreu, o tile foi despejado enquanto baixava, ou ele foi
       // pedido de novo e este é o pedido velho.
       if (this.descartada || !item.vivo || this.tiles.get(t.chave) !== item) return;
 
-      const segmentos = contarSegmentos(fr.comprimentos);
-      if (segmentos === 0) {
-        // Tile de oceano aberto: nada a desenhar, mas CARREGADO. Ver o
-        // comentário de `pronto` em ItemTile.
-        item.pronto = true;
-        this.reavaliarNivel(this.nivelAtual);
-        return;
-      }
-
-      const pos = new Float32Array(segmentos * 6);
-      const cor = new Float32Array(segmentos * 6);
-      const p = new THREE.Vector3();
-
-      let lido = 0, escrito = 0;
-      for (let i = 0; i < fr.linhas; i++) {
-        const n = fr.comprimentos[i];
-        const [cr, cg, cb] = PESO[fr.classes[i]] ?? PESO[PAIS];
-        for (let k = 0; k < n - 1; k++) {
-          const a = (lido + k) * 2;
-          this.paraCena(fr.coordenadas[a + 1], fr.coordenadas[a], p);
-          pos[escrito] = p.x; pos[escrito + 1] = p.y; pos[escrito + 2] = p.z;
-          this.paraCena(fr.coordenadas[a + 3], fr.coordenadas[a + 2], p);
-          pos[escrito + 3] = p.x; pos[escrito + 4] = p.y; pos[escrito + 5] = p.z;
-          cor[escrito] = cr; cor[escrito + 1] = cg; cor[escrito + 2] = cb;
-          cor[escrito + 3] = cr; cor[escrito + 4] = cg; cor[escrito + 5] = cb;
-          escrito += 6;
-        }
-        lido += n;
-      }
-
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-      geo.setAttribute("color", new THREE.BufferAttribute(cor, 3));
-      geo.computeBoundingSphere();
-
-      const linha = new THREE.LineSegments(geo, this.material);
-      // Nível mais fino desenha por cima do mais grosso, como nos tiles de
-      // imagem: com o teste de profundidade desligado, a ordem é a única coisa
-      // que decide quem fica na frente.
-      linha.renderOrder = ORDEM.FRONTEIRAS + t.z * 0.01;
-      linha.frustumCulled = false;
-      // O nível fica no objeto: é por ele que `aplicarVisibilidade` decide, e
-      // é por ele que o teste consegue perguntar o que está na tela.
-      linha.userData.z = t.z;
-      // Nasce invisível: quem decide o que aparece é `aplicarVisibilidade`,
-      // e um tile que se mostra sozinho ao chegar é exatamente a linha dupla
-      // que esta camada acabou de deixar de ter.
-      linha.visible = false;
-      item.linha = linha;
+      if (this.plano) { this.montarPlano(t, item, fr); return; }
+      this.montarGlobo(t.z, item, fr);
       item.pronto = true;
-      this.grupo.add(linha);
 
       this.falhas = 0;
       this.avisoFn?.(null);
@@ -360,6 +358,156 @@ export class FronteirasGlobo {
   }
 
   /**
+   * A geometria do tile no globo. Separada de `pedir` para poder ser REFEITA
+   * sem rede: quando uma classe é escondida (definirClassesOcultas) ou o
+   * relevo muda (definirRelevo). Tile sem segmento visível fica sem linha --
+   * e continua PRONTO: carregado não é o mesmo que ter o que desenhar.
+   */
+  private montarGlobo(z: number, item: ItemTile, fr: Fronteiras) {
+    let segmentos = 0;
+    for (let i = 0; i < fr.linhas; i++) {
+      if (!this.ocultas.has(fr.classes[i])) segmentos += Math.max(0, fr.comprimentos[i] - 1);
+    }
+    if (segmentos === 0) return;
+
+    const pos = new Float32Array(segmentos * 6);
+    const cor = new Float32Array(segmentos * 6);
+    const p = new THREE.Vector3();
+
+    let lido = 0, escrito = 0;
+    for (let i = 0; i < fr.linhas; i++) {
+      const n = fr.comprimentos[i];
+      if (this.ocultas.has(fr.classes[i])) { lido += n; continue; }
+      const [cr, cg, cb] = (this.opc.peso ?? PESO)[fr.classes[i]] ?? PESO[PAIS];
+      for (let k = 0; k < n - 1; k++) {
+        const a = (lido + k) * 2;
+        this.paraCena(fr.coordenadas[a + 1], fr.coordenadas[a], p, z);
+        pos[escrito] = p.x; pos[escrito + 1] = p.y; pos[escrito + 2] = p.z;
+        this.paraCena(fr.coordenadas[a + 3], fr.coordenadas[a + 2], p, z);
+        pos[escrito + 3] = p.x; pos[escrito + 4] = p.y; pos[escrito + 5] = p.z;
+        cor[escrito] = cr; cor[escrito + 1] = cg; cor[escrito + 2] = cb;
+        cor[escrito + 3] = cr; cor[escrito + 4] = cg; cor[escrito + 5] = cb;
+        escrito += 6;
+      }
+      lido += n;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(cor, 3));
+    geo.computeBoundingSphere();
+
+    const linha = new THREE.LineSegments(geo, this.material);
+    // Nível mais fino desenha por cima do mais grosso, como nos tiles de
+    // imagem: com o teste de profundidade desligado, a ordem é a única coisa
+    // que decide quem fica na frente.
+    linha.renderOrder = (this.opc.ordem ?? ORDEM.FRONTEIRAS) + z * 0.01;
+    linha.frustumCulled = false;
+    // O nível fica no objeto: é por ele que `aplicarVisibilidade` decide, e
+    // é por ele que o teste consegue perguntar o que está na tela.
+    linha.userData.z = z;
+    // Nasce invisível: quem decide o que aparece é `aplicarVisibilidade`,
+    // e um tile que se mostra sozinho ao chegar é exatamente a linha dupla
+    // que esta camada acabou de deixar de ter.
+    linha.visible = false;
+    item.linha = linha;
+    this.aplicarCompressao(item);
+    this.grupo.add(linha);
+  }
+
+  /**
+   * ESCONDE CLASSES DE LINHA (costa, país, estado; ou as classes de via).
+   * Ver src/referencias.ts. Refaz a geometria dos tiles que já chegaram, sem
+   * rede -- o dado (fr) fica guardado justamente para isto.
+   */
+  definirClassesOcultas(ocultas: Set<number>) {
+    const iguais = ocultas.size === this.ocultas.size && [...ocultas].every((c) => this.ocultas.has(c));
+    if (iguais) return;
+    this.ocultas = new Set(ocultas);
+    for (const item of this.tiles.values()) this.refazer(item);
+    this.aplicarVisibilidade();
+  }
+
+  /** Joga fora a geometria do tile e a monta de novo a partir de `fr`. */
+  private refazer(item: ItemTile) {
+    if (!item.fr) return;
+    if (item.linha) {
+      this.grupo.remove(item.linha);
+      item.linha.geometry.dispose();
+      item.linha = null;
+    }
+    if (this.plano) this.montarPlano({ z: item.z } as Tile, item, item.fr);
+    else this.montarGlobo(item.z, item, item.fr);
+  }
+
+  /** A geometria do tile no mapa plano: graus, uma vez por cópia do mundo. */
+  private montarPlano(t: Tile, item: ItemTile, fr: Fronteiras) {
+    const pl = this.plano!;
+    const pos: number[] = [], cor: number[] = [];
+    let lido = 0;
+    for (let i = 0; i < fr.linhas; i++) {
+      const n = fr.comprimentos[i];
+      if (this.ocultas.has(fr.classes[i])) { lido += n; continue; }
+      const [cr, cg, cb] = (this.opc.peso ?? PESO)[fr.classes[i]] ?? PESO[PAIS];
+      for (let k = 0; k < n - 1; k++) {
+        const a = (lido + k) * 2;
+        const lng1 = fr.coordenadas[a], lat1 = fr.coordenadas[a + 1];
+        const lng2 = fr.coordenadas[a + 2], lat2 = fr.coordenadas[a + 3];
+        // Salto de mais de meio mundo é a linha voltando pela emenda.
+        if (Math.abs(lng2 - lng1) > 180) continue;
+        for (const dx of pl.copias) {
+          pos.push(lng1 + dx, lat1, pl.z, lng2 + dx, lat2, pl.z);
+          cor.push(cr, cg, cb, cr, cg, cb);
+        }
+      }
+      lido += n;
+    }
+    item.pronto = true;
+    if (pos.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute("color", new THREE.Float32BufferAttribute(cor, 3));
+      const linha = new THREE.LineSegments(geo, this.material);
+      linha.renderOrder = pl.ordem + t.z * 0.001;
+      linha.frustumCulled = false;
+      linha.userData.z = t.z;
+      linha.visible = false;
+      item.linha = linha;
+      this.grupo.add(linha);
+    }
+    this.falhas = 0;
+    this.avisoFn?.(null);
+    this.reavaliarNivel(this.nivelAtual);
+  }
+
+  /**
+   * APROXIMA AS LINHAS DA IMAGEM QUANDO A CÂMERA DESCE. (15/10/2026)
+   *
+   * Ver fatorDeCasca em globo/cascas.ts: a casca fixa de 765 m deslocava a
+   * costa desenhada em até 2,9 vezes a distância ao centro da tela, no chão
+   * da câmera. Uma escala radial por tile -- barata, e o dado (fr) não é
+   * tocado; o tile que chega depois já nasce na escala vigente.
+   */
+  comprimir(eBase: number, k: number) {
+    if (this.plano) return;
+    const c = this.compressao;
+    if (Math.abs(eBase - c.eBase) < 1e-9 && Math.abs(k - c.k) < 1e-4) return;
+    this.compressao = { eBase, k };
+    for (const item of this.tiles.values()) this.aplicarCompressao(item);
+  }
+
+  private aplicarCompressao(item: ItemTile) {
+    if (!item.linha) return;
+    const e0 = this.elevacaoDoNivel(item.z);
+    item.linha.scale.setScalar(raioComprimido(e0, this.compressao.eBase, this.compressao.k) / e0);
+  }
+
+  private elevacaoDoNivel(z: number): number {
+    const e = this.opc.elevacao;
+    return typeof e === 'function' ? e(z) : e ?? 1.0025;
+  }
+
+  /**
    * lat/lng → posição na cena, na convenção do globe.gl.
    *
    * Precisa bater com `getCoords` do globe.gl, senão a fronteira fica girada em
@@ -370,7 +518,7 @@ export class FronteirasGlobo {
    * fronteira desaparece dentro da textura em algumas placas; mais e ela
    * descola visivelmente do relevo no limbo do globo.
    */
-  private paraCena(lat: number, lng: number, alvo: THREE.Vector3) {
+  private paraCena(lat: number, lng: number, alvo: THREE.Vector3, z = 0) {
     const la = (lat * Math.PI) / 180;
     const lo = (lng * Math.PI) / 180;
     // A FRONTEIRA ACOMPANHA O RELEVO. Com a malha 3D levantada e opaca, uma
@@ -382,7 +530,7 @@ export class FronteirasGlobo {
     // que impede a linha de rasar a superfície e sumir por profundidade em
     // algumas placas.
     const h = this.relevo ? this.relevo(lat, lng) : 0;
-    const r = this.raio * (1 + h) * 1.0025;
+    const r = this.raio * (1 + h) * this.elevacaoDoNivel(z);
     const c = Math.cos(la);
     alvo.set(r * c * Math.sin(lo), r * Math.sin(la), r * c * Math.cos(lo));
   }
@@ -395,31 +543,16 @@ export class FronteirasGlobo {
    * a razão de `fr` ficar guardado.
    */
   definirRelevo(fn: ((lat: number, lng: number) => number) | null) {
+    if (this.plano) return;   // no mapa plano não há relevo para acompanhar
     this.relevo = fn;
     for (const item of this.tiles.values()) this.reposicionar(item);
   }
 
   private reposicionar(item: ItemTile) {
-    const fr = item.fr, linha = item.linha;
-    if (!fr || !linha) return;
-    const pos = linha.geometry.getAttribute("position") as THREE.BufferAttribute;
-    const p = new THREE.Vector3();
-
-    let lido = 0, escrito = 0;
-    for (let i = 0; i < fr.linhas; i++) {
-      const n = fr.comprimentos[i];
-      for (let k = 0; k < n - 1; k++) {
-        const a = (lido + k) * 2;
-        this.paraCena(fr.coordenadas[a + 1], fr.coordenadas[a], p);
-        pos.setXYZ(escrito, p.x, p.y, p.z);
-        this.paraCena(fr.coordenadas[a + 3], fr.coordenadas[a + 2], p);
-        pos.setXYZ(escrito + 1, p.x, p.y, p.z);
-        escrito += 2;
-      }
-      lido += n;
-    }
-    pos.needsUpdate = true;
-    linha.geometry.computeBoundingSphere();
+    // Refazer, e não mexer nas posições: com classes escondidas a geometria
+    // não tem mais um segmento por segmento do dado, e o índice não bate.
+    this.refazer(item);
+    this.aplicarVisibilidade();
   }
 
   private descartar(chave: string) {

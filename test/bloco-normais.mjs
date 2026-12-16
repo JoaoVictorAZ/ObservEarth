@@ -56,7 +56,7 @@ function normalDe(pos, ia, ib, ic) {
 }
 
 const c = campo(24, 24);
-const m = malhaDoTerreno(c, CAIXA, 10, 0);
+const m = malhaDoTerreno(c, CAIXA, 0);
 
 console.log("\na malha existe e é sólida");
 

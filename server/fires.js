@@ -19,11 +19,31 @@ function parseCsv(text) {
 }
 
 /**
+ * AS FONTES ACEITAS, e a padrão. (26/09/2026)
+ *
+ * O padrão era VIIRS_SNPP_NRT, e a NASA anunciou que os dados do Suomi NPP
+ * deixam de ser publicados em 1º/11/2026 (nota do serviço "Satellite (VIIRS)
+ * Thermal Hotspots and Fire Activity" no ArcGIS Living Atlas). A camada de
+ * focos ficaria vazia sem erro nenhum. NOAA-20 é o mesmo sensor, na mesma
+ * resolução de 375 m, e continua. NOAA-21 fica aceito para comparação.
+ *
+ * A lista também fecha a porta que estava aberta: `source` vinha da URL e
+ * entrava cru no caminho da requisição ao FIRMS, junto com a chave.
+ */
+export const FONTES_FIRMS = ["VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT", "VIIRS_SNPP_NRT", "MODIS_NRT"];
+export const FONTE_FIRMS_PADRAO = "VIIRS_NOAA20_NRT";
+
+/**
  * @param {string} dateStr  YYYY-MM-DD
  * @param {number} days     1..10 (limite do FIRMS)
- * @param {string} source   VIIRS_SNPP_NRT | VIIRS_NOAA20_NRT | MODIS_NRT
+ * @param {string} source   uma de FONTES_FIRMS
  */
-export async function fetchFires(fetchImpl, dateStr, days = 1, source = "VIIRS_SNPP_NRT") {
+export async function fetchFires(fetchImpl, dateStr, days = 1, source = FONTE_FIRMS_PADRAO) {
+  if (!FONTES_FIRMS.includes(source)) {
+    const err = new Error(`fonte FIRMS desconhecida: ${String(source).slice(0, 40)}`);
+    err.status = 400; err.code = "BAD_SOURCE";
+    throw err;
+  }
   if (!has("FIRMS_MAP_KEY")) {
     const err = new Error(
       "FIRMS_MAP_KEY ausente. Gere a chave gratuita em " +

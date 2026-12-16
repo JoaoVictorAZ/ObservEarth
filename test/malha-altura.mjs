@@ -100,16 +100,31 @@ ok("o clamp por vértice muda o resultado onde há canto saturado", () => {
 
   const porVertice = amostrarNaMalha(CAMPO, lat, lng, limitar);
   const noFim = limitar(amostrarNaMalha(CAMPO, lat, lng));
-
   assert.ok(Number.isFinite(porVertice) && Number.isFinite(noFim));
-  // Com esta grade os dois caminhos coincidem (nada satura); o que este teste
-  // fixa e' que a ordem e' a do VERTICE -- ver abaixo o caso que separa.
-  const saturado = { nx: 2, ny: 2, valores: new Float32Array([0, 50, 0, 0]) };
-  const l = latMeio(latDaLinha(0, 2), latDaLinha(1, 2));
-  const g = lngDaColuna(0, 2) + (lngDaColuna(1, 2) - lngDaColuna(0, 2)) * 0.5;
+
+  // O CASO QUE SEPARA AS DUAS ORDENS precisa de duas condicoes ao mesmo tempo:
+  // um canto SATURADO e um ponto FORA DA DIAGONAL.
+  //
+  // A primeira versao deste teste amostrava o centro da celula, que fica
+  // exatamente sobre a diagonal a-c. Ali os dois triangulos coincidem, a
+  // contribuicao do canto saturado se cancela, e os dois caminhos davam ZERO.
+  // O teste ficou vermelho desde que foi escrito, e a migracao o carregou como
+  // "falha preexistente" -- quando era o ponto de amostragem, nao a regra.
+  const saturado = { nx: 4, ny: 4, valores: new Float32Array(16) };
+  saturado.valores[1] = 50;                    // canto (1,0), muito acima do teto
+
+  const lat0 = latDaLinha(0, 4), lat1 = latDaLinha(1, 4);
+  const lng0 = lngDaColuna(0, 4), lng1 = lngDaColuna(1, 4);
+  // tx = 0,75 e ty = 0,25: dentro do triangulo (a, b, c), longe da diagonal.
+  const l = lat0 + (lat1 - lat0) * 0.25;
+  const g = lng0 + (lng1 - lng0) * 0.75;
+
   const a = amostrarNaMalha(saturado, l, g, limitar);
   const b = limitar(amostrarNaMalha(saturado, l, g));
-  assert.notEqual(a, b, "a ordem do clamp precisava fazer diferença aqui");
+  assert.ok(Math.abs(a - b) > 1e-6,
+            `a ordem do clamp precisava fazer diferenca: ${a} vs ${b}`);
+  // E a ordem certa e' a do VERTICE, que e' o que a malha desenha.
+  assert.ok(a <= 1 + 1e-9, `o valor por vertice estourou o teto: ${a}`);
 });
 
 console.log("\nausência continua sendo ausência");

@@ -41,6 +41,8 @@ import { FAMILIES, ruleOf, OVERLAY_LAYERS, FIELD_FAMILY, type Family } from "../
 import { DensidadeVento } from "./DensidadeVento";
 import { MalhaPainel } from "./MalhaPainel";
 import { useMalhaStore } from "../../store/malhaStore";
+import { useReferenciaStore } from "../../store/referenciaStore";
+import { REFERENCIAS, type ItemDeReferencia } from "../../referencias";
 
 interface ItemRaster {
   id: string;
@@ -51,6 +53,26 @@ interface ItemRaster {
 }
 
 const acentoDa = (id: string) => FAMILIES.find((f) => f.id === id)?.accent ?? "var(--rule-hi)";
+
+/**
+ * AS REFERÊNCIAS DO MAPA, num grupo próprio e FORA do "No ar". (15/10/2026)
+ *
+ * Pedido: "opções de mostrar ou não -- cidades, países, estradas, reservas".
+ * Não é família da taxonomia porque não é dado: é o que situa a leitura do
+ * dado. Por isso também não aparece no "No ar" -- uma lista de treze
+ * referências ligadas por padrão esconderia as duas camadas que importam.
+ * Ver src/referencias.ts.
+ */
+const FAMILIA_REFERENCIAS: Family = {
+  id: "referencias",
+  title: "Referências do mapa",
+  nature: "Limites, nomes, vias e áreas: o que situa a leitura. Não é medida.",
+  encoding: "linhas",
+  slot: "vector",
+  exclusive: false,
+  accent: "var(--rule-hi)",
+};
+const GRUPOS_DE_REFERENCIA: ItemDeReferencia["grupo"][] = ["Limites e nomes", "Vias", "Áreas"];
 
 export const LeftDock: React.FC = () => {
   const {
@@ -64,6 +86,7 @@ export const LeftDock: React.FC = () => {
     hospitalsOn, setHospitalsOn,
     estacoesOn, setEstacoesOn,
     relevoOn, setRelevoOn,
+    areasOn, setAreasOn,
     hycomOn, setHycomOn,
     windInfo, isoInfo, fireInfo, geoInfo,
     openaqInfo, hospitalInfo, hycomInfo, estacoesInfo,
@@ -73,6 +96,8 @@ export const LeftDock: React.FC = () => {
   const setMalhaAtiva = useMalhaStore((m) => m.setAtiva);
   const malhaErro = useMalhaStore((m) => m.erro);
   const fontes = useFontesStore((s) => s.fontes);
+  const referencias = useReferenciaStore((r) => r.estado);
+  const definirReferencia = useReferenciaStore((r) => r.definir);
 
   const { sidebarOpen } = useUIStore();
   const [busca, setBusca] = useState("");
@@ -137,6 +162,7 @@ export const LeftDock: React.FC = () => {
     hospitals: [hospitalsOn, setHospitalsOn, hospitalInfo],
     estacoes: [estacoesOn, setEstacoesOn, estacoesInfo],
     relevo: [relevoOn, setRelevoOn, modo === "mapa" ? null : "disponível no modo mapa plano"],
+    areas: [areasOn, setAreasOn, "a partir da vista regional — nível 6"],
     malha: [malhaAtiva, setMalhaAtiva, modo === "mapa" ? "disponível no modo globo" : malhaErro],
   };
 
@@ -324,6 +350,57 @@ export const LeftDock: React.FC = () => {
             </section>
           );
         })}
+
+        {/* ---- referências do mapa: o que situa a leitura ------------------ */}
+        {(() => {
+          const filtraRef = (r: ItemDeReferencia) =>
+            !q || (r.rotulo + " " + r.dica + " " + r.grupo).toLowerCase().includes(q);
+          const itens = REFERENCIAS.filter(filtraRef);
+          if (!itens.length) return null;
+          const fam = FAMILIA_REFERENCIAS;
+          const escondidas = REFERENCIAS.filter((r) => !referencias[r.chave]).length;
+          return (
+            <section className="fm">
+              <Cabecalho fam={fam} n={itens.length} aceso={false} />
+              {aberta(fam.id) && (
+                <div id={`fm-${fam.id}`} className="fm-itens" style={{ ["--fam" as string]: fam.accent }}>
+                  {escondidas > 0 && (
+                    <p className="cm-nota">{escondidas} de {REFERENCIAS.length} escondidas</p>
+                  )}
+                  {GRUPOS_DE_REFERENCIA.map((g) => {
+                    const doGrupo = itens.filter((r) => r.grupo === g);
+                    if (!doGrupo.length) return null;
+                    // As classes de área só existem com a camada de área ligada;
+                    // mostrar o controle desabilitado diz onde ligar, em vez de
+                    // um interruptor que não faz nada.
+                    const semCamada = g === "Áreas" && !areasOn;
+                    return (
+                      <div key={g} className="ref-grupo">
+                        <p className="ref-tit">{g}</p>
+                        {semCamada && (
+                          <p className="cm-nota">ligue “Áreas protegidas e uso do solo” em Estrutura</p>
+                        )}
+                        {doGrupo.map((r) => {
+                          const on = referencias[r.chave];
+                          return (
+                            <label key={r.chave} className={`cm ${on && !semCamada ? "cm-on" : ""}`} title={r.dica}>
+                              <input
+                                type="checkbox" checked={on} disabled={semCamada}
+                                onChange={(e) => definirReferencia(r.chave, e.target.checked)}
+                              />
+                              <span className="cm-fio" aria-hidden="true" />
+                              <span className="cm-nome">{r.rotulo}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          );
+        })()}
 
         {geoInfo && <p className="cm-nota cm-nota-aviso">{geoInfo}</p>}
 

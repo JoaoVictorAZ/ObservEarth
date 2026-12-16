@@ -24,6 +24,36 @@ import { useBlocoStore, LADOS } from "../../store/blocoStore";
 import { useMalhaStore } from "../../store/malhaStore";
 import { useLayerStore } from "../../store/layerStore";
 import { useJanelaFlutuante, MOVER, type Caixa } from "../../janelas";
+import { tapaAVista } from "../../render/cobertura.ts";
+import { terrainMetrics, TERRAIN_CONFIG } from "../../diagnostics/terrainMetrics.ts";
+import { downloadTerrainReport } from "../../diagnostics/terrainBrowser.ts";
+import { LegendaDaAnalise, BarraDeClasses } from './LegendaDaAnalise';
+import { CenaPorTiles } from '../../terrain/adapters/cenaPorTiles';
+
+/**
+ * O MOTOR DO RECORTE (passo 2 / E8.3). Por tiles é o padrão; `?terrainPath=
+ * worker` ou `legacy` volta ao bloco por grade -- é a rota de volta que a E8.3
+ * exige a cada troca de padrão. O PAINEL é o mesmo nos dois: muda só quem
+ * desenha.
+ */
+const POR_TILES = TERRAIN_CONFIG.active === 'tiled';
+type Motor = BlocoCena | CenaPorTiles;
+
+/** O que o painel mostra da cena por tiles, lido a cada meio segundo. */
+interface VistaDosTiles {
+  desenhados: number; pendentes: number; completo: boolean;
+  nivel: number; fonteM: number; malhaM: number;
+  minimo: number | null; maximo: number | null; nivelDaAmostra: number | null; raizesAusentes: number;
+  analise: ReturnType<CenaPorTiles['estadoDaAnalise']>;
+}
+import type { Camada } from '../../terrain/analysis/atlas';
+import { SismosDoRecorte } from './SismosDoRecorte';
+import { FonteDoMar } from './FonteDoMar';
+
+/** As camadas do recorte padrão, com o rótulo do botão. */
+const CAMADAS_DO_PAINEL: [Camada, string][] = [
+  ['elevacao', 'Elevação'], ['declividade', 'Declividade'], ['orientacao', 'Orientação'], ['sombreamento', 'Sombreamento'],
+];
 
 const CHAVE = "obs:bloco:pos:v1";
 const MIN_W = 420;
@@ -45,7 +75,11 @@ const num = (v: number | null | undefined, casas = 0) =>
     ? "sem dado"
     : v.toLocaleString("pt-BR", { minimumFractionDigits: casas, maximumFractionDigits: casas });
 
-export const BlocoPanel: React.FC = () => {
+// UM PAINEL SÓ (passo 2). O painel separado por tiles da E4 foi retirado: o
+// painel padrão escolhe o motor por TERRAIN_CONFIG, e a interface é a mesma.
+export const BlocoPanel: React.FC = () => <BlocoPanelAtual/>;
+
+const BlocoPanelAtual: React.FC = () => {
   const {
     aberto, lat, lng, ladoKm, exagero, mostrarCampo, mostrarParedes,
     curvas, rampaAdaptativa, faixas, campoLocal, agua, regua, percentis, qualidade, multiploCurvas, limiarMar,
@@ -54,6 +88,7 @@ export const BlocoPanel: React.FC = () => {
     setCurvas, setRampaAdaptativa, setFaixas, setCampoLocal, setAgua, setRegua,
     setPercentis, setQualidade, setMultiploCurvas, setLimiarMar,
     setAlturaCampo, setOpacidadeCampo, carregar,
+    camada, azimute, analise, setCamada, setAzimute,
   } = useBlocoStore();
 
   const campoGlobal = useMalhaStore((m) => m.campo);
@@ -69,7 +104,7 @@ export const BlocoPanel: React.FC = () => {
   // entre o React e o motor pelo mesmo nó — a mesma separação que `.stage` e
   // `.stage-tela` fazem no globo.
   const caixaRef = useRef<HTMLDivElement>(null);
-  const cenaRef = useRef<BlocoCena | null>(null);
+  const cenaRef = useRef<Motor | null>(null);
 
   // ---------------------------------------------------------------------------
   // A CENA É ESTADO, E NÃO APENAS REFERÊNCIA.
@@ -86,12 +121,32 @@ export const BlocoPanel: React.FC = () => {
   //
   // Guardar a cena em estado dá a ela uma identidade que muda a cada criação, e
   // é essa identidade que entra nas listas de dependência abaixo.
-  const [cena, setCena] = useState<BlocoCena | null>(null);
+  const [cena, setCena] = useState<Motor | null>(null);
+  const [vistaTiles, setVistaTiles] = useState<VistaDosTiles | null>(null);
   const [erroCena, setErroCena] = useState<string | null>(null);
+  const [preparando, setPreparando] = useState(false);
 
   const jan = useJanelaFlutuante({
     id: "bloco", chave: CHAVE, padrao: padraoBloco, minW: MIN_W, minH: MIN_H,
   });
+
+  // A SUPERFÍCIE DE TRÁS SÓ PARA SE ESTA JANELA DE FATO A TAPAR. (26/09/2026)
+  //
+  // Antes ela era suspensa sempre que o recorte abria, com a justificativa de
+  // que "o painel cobre a vista inteira". Medido: 740x499 numa janela de
+  // 1440x900, ou 28% da área -- e os outros 72% ficavam congelados, sem
+  // responder a hora, camada ou giro. Quem decide agora é a medida, e ela
+  // acompanha o arrasto e o redimensionamento da janela.
+  const setTapaAVista = useBlocoStore((s) => s.setTapaAVista);
+  useEffect(() => {
+    if (!aberto) { setTapaAVista(false); return; }
+    const medir = () => setTapaAVista(
+      !jan.minimizada && tapaAVista(jan.caixa, window.innerWidth, window.innerHeight),
+    );
+    medir();
+    window.addEventListener("resize", medir);
+    return () => window.removeEventListener("resize", medir);
+  }, [aberto, jan.minimizada, jan.caixa.x, jan.caixa.y, jan.caixa.w, jan.caixa.h, setTapaAVista]);
 
   // ---- ciclo da cena ------------------------------------------------------
   useEffect(() => {
@@ -116,9 +171,11 @@ export const BlocoPanel: React.FC = () => {
     // Preso aqui, a mesma falha vira uma frase legível no palco. Vale a regra
     // do projeto: se a coisa não existe, a tela DIZ que não existe.
     // -------------------------------------------------------------------------
-    let nova: BlocoCena;
+    let nova: Motor;
+    setPreparando(false);
     try {
-      nova = new BlocoCena(caixa);
+      nova = POR_TILES ? new CenaPorTiles(caixa) : new BlocoCena(caixa);
+      nova.onPreparation = (loading, error) => { setPreparando(loading); setErroCena(error); };
     } catch (e) {
       setCena(null);
       cenaRef.current = null;
@@ -132,6 +189,9 @@ export const BlocoPanel: React.FC = () => {
 
     setErroCena(null);
     setCena(nova);
+    // Ponto de inspeção do recorte, só leitura: é por aqui que as sondas leem
+    // nível, tiles e diagnóstico sem depender do texto do painel.
+    (window as unknown as { obsBloco?: unknown }).obsBloco = nova;
     const cena = nova;
     cenaRef.current = cena;
     cena.redimensionar();
@@ -144,6 +204,7 @@ export const BlocoPanel: React.FC = () => {
 
     return () => {
       ro.disconnect();
+      cena.onPreparation = undefined;
       cena.dispose();
       cenaRef.current = null;
       setCena((c) => (c === cena ? null : c));
@@ -161,8 +222,28 @@ export const BlocoPanel: React.FC = () => {
   useEffect(() => { void carregar(); }, [aberto, lat, lng, ladoKm, qualidade, carregar]);
 
   useEffect(() => {
-    if (cena && relevo) cena.definirRelevo(relevo);
+    if (cena) cena.definirRelevo(relevo);
   }, [cena, relevo]);
+
+  // POR TILES: o recorte vai direto para a cena -- não há grade para baixar.
+  useEffect(() => {
+    if (cena instanceof CenaPorTiles && lat != null && lng != null) cena.definirRecorte(caixaEmVolta(lat, lng, ladoKm));
+  }, [cena, lat, lng, ladoKm]);
+  useEffect(() => { if (cena instanceof CenaPorTiles) cena.definirQualidade(qualidade); }, [cena, qualidade]);
+  useEffect(() => {
+    if (!(cena instanceof CenaPorTiles)) { setVistaTiles(null); return; }
+    const ler = () => {
+      const s = cena.snapshot();
+      if (!s) return;
+      setVistaTiles({ desenhados: s.manager.draw, pendentes: s.manager.pending, completo: !!s.manager.selection?.complete,
+        nivel: s.procedencia.nivel, fonteM: s.procedencia.fonteM, malhaM: s.procedencia.malhaM,
+        minimo: s.amostra?.minimo ?? null, maximo: s.amostra?.maximo ?? null, nivelDaAmostra: s.amostra?.nivel ?? null, raizesAusentes: s.amostra?.raizesAusentes ?? 0,
+        analise: cena.estadoDaAnalise() });
+    };
+    ler();
+    const t = setInterval(ler, 500);
+    return () => clearInterval(t);
+  }, [cena]);
 
   // O CAMPO É RECORTADO NA GRADE DO BLOCO, e não desenhado na grade do GFS.
   //
@@ -171,13 +252,16 @@ export const BlocoPanel: React.FC = () => {
   // terreno dá uma superfície suave — e é interpolação declarada, não dado
   // novo: o `titulo` do campo continua dizendo de onde ele veio.
   useEffect(() => {
-    if (!cena || !relevo) return;
+    if (!cena || (!relevo && !POR_TILES)) return;
     if (!campoGlobal || !escalaCampo || !mostrarCampo) {
       cena.definirCampo(null, null);
       return;
     }
     const cx = caixaEmVolta(lat ?? 0, lng ?? 0, ladoKm);
-    const { nx, ny } = relevo.campo;
+    // Por tiles não há grade do terreno; 128 x 128 dá a mesma superfície que a
+    // metade da grade "médio" (384) dava. O campo do modelo não tem detalhe
+    // para sustentar mais que isso.
+    const { nx, ny } = relevo ? relevo.campo : { nx: 128, ny: 128 };
     // Metade da resolução do terreno: o campo do modelo não tem detalhe para
     // sustentar a grade fina, e gastar vértice nele seria fingir que tem.
     const recorte = recortarCampo(
@@ -205,8 +289,37 @@ export const BlocoPanel: React.FC = () => {
   useEffect(() => { cena?.definirCampoLocal(campoLocal); }, [cena, campoLocal, campoGlobal]);
   useEffect(() => { cena?.definirAlturaCampo(alturaCampo); }, [cena, alturaCampo, relevo]);
   useEffect(() => { cena?.definirOpacidadeCampo(opacidadeCampo); }, [cena, opacidadeCampo]);
+  // CAMADA E SOL SÃO UNIFORM (passo 1): nenhum dos dois recria a cena nem o relevo.
+  useEffect(() => { cena?.definirCamada(camada); }, [cena, camada]);
+  useEffect(() => { cena?.definirSol(azimute); }, [cena, azimute]);
+  // A análise só entra na cena se for DESTE relevo. Declarado depois do efeito
+  // que entrega o relevo, porque aquele apaga a análise anterior.
+  useEffect(() => {
+    if (!cena) return;
+    const r = analise.resultado;
+    cena.definirAnalise(r && analise.relevo === relevo ? { nx: r.nx, ny: r.ny, dados: r.dados } : null);
+  }, [cena, analise, relevo]);
 
   if (!aberto || lat == null || lng == null) return null;
+
+  // A ANÁLISE COMO O PAINEL A MOSTRA, de onde quer que venha: o store calcula
+  // na grade do bloco; a cena por tiles, no nível do plano (E7.2).
+  const vistaAnalise = (() => {
+    if (!POR_TILES) {
+      if (analise.estado === 'pronta' && analise.resultado) {
+        const d = analise.resultado.declaracao;
+        return { estado: 'pronta' as const, resumo: analise.resultado.resumo, texto: `${d.algoritmo}. ${d.ressalvas.join(' ')}` };
+      }
+      return { estado: analise.estado, mensagem: analise.mensagem };
+    }
+    const a = vistaTiles?.analise;
+    if (!a || a.estado === 'ociosa') return { estado: 'ociosa' as const };
+    if (a.estado === 'calculando') return { estado: 'calculando' as const, progresso: `${a.prontos}/${a.total} tiles` };
+    if (a.estado !== 'pronta' || !a.resumo) return { estado: 'erro' as const, mensagem: a.mensagem };
+    const d = a.declaracao;
+    return { estado: 'pronta' as const, resumo: a.resumo,
+      texto: d ? `Horn (1981), nível ${d.nivel}, ~${Math.round(d.resolucaoChaoM)} m por célula. ${d.ressalvas.join(' ')}` : '' };
+  })();
 
   const tam = tamanhoKm(caixaEmVolta(lat, lng, ladoKm));
   const est = cena?.estado;
@@ -277,14 +390,63 @@ export const BlocoPanel: React.FC = () => {
                 como `removeChild` em nó que já não é filho de ninguém. */}
             <div ref={caixaRef} className="bloco-tela" />
             {erroCena && <div className="bloco-aviso bloco-aviso-erro">{erroCena}</div>}
-            {!erroCena && carregando && <div className="bloco-aviso">montando o terreno…</div>}
+            {!erroCena && (carregando || preparando || (POR_TILES && vistaTiles?.desenhados === 0)) && <div className="bloco-aviso">montando o terreno…</div>}
+            {!carregando && !preparando && relevo?.actualQuality && relevo.actualQuality !== relevo.requestedQuality && <div className="bloco-aviso">Qualidade {relevo.actualQuality} para respeitar o limite de memória.</div>}
             {!erroCena && erro && <div className="bloco-aviso bloco-aviso-erro">{erro}</div>}
-            {!erroCena && !carregando && !erro && (
+            {!erroCena && !carregando && !preparando && !erro && (
               <div className="bloco-dica">arraste para girar · roda para aproximar</div>
             )}
           </div>
 
           <div className="bloco-lado">
+            {TERRAIN_CONFIG.enabled && (
+              <button type="button" onClick={() => downloadTerrainReport({
+                exportedAt: new Date().toISOString(), path: TERRAIN_CONFIG,
+                view: cena?.diagnostico(), measurements: terrainMetrics.snapshot(),
+              })}>Exportar diagnóstico do terreno</button>
+            )}
+            {/* ---- o que está na tela, POR TILES ----
+                O detalhe muda com a câmera, então os números são ao vivo. A
+                altitude vem da amostra grosseira do recorte (E5.6), e isso
+                vai escrito -- não é o mínimo e o máximo do terreno desenhado. */}
+            {POR_TILES && vistaTiles && (
+              <div className="bloco-res">
+                <div className="bloco-num">
+                  <span className="bloco-num-r">Altitude</span>
+                  <span className="bloco-num-v">
+                    {vistaTiles.minimo != null && vistaTiles.maximo != null
+                      ? <>{num(vistaTiles.minimo)} a {num(vistaTiles.maximo)} m</> : 'aguardando a amostra'}
+                    <small>{vistaTiles.nivelDaAmostra != null ? `amostra de nível ${vistaTiles.nivelDaAmostra}` : 'amostra do recorte'}{vistaTiles.raizesAusentes > 0 ? ` · PARCIAL: ${vistaTiles.raizesAusentes} tile(s) sem dado` : ''}</small>
+                  </span>
+                </div>
+                <FonteDoMar caixa={lat != null && lng != null ? caixaEmVolta(lat, lng, ladoKm) : null} />
+                {/* O NÚMERO PRINCIPAL É A MALHA, e não a fonte. Mostrar a
+                    fonte aqui ("35 m") anunciava um detalhe que a tela não
+                    tinha: com 33 vértices por tile a malha estava em 280 m. */}
+                <div className="bloco-num">
+                  <span className="bloco-num-r">Detalhe na tela</span>
+                  <span className="bloco-num-v">
+                    ~{num(vistaTiles.malhaM)} m
+                    <small>entre vértices · nível {vistaTiles.nivel} · {vistaTiles.desenhados} tiles{vistaTiles.pendentes ? ` · refinando ${vistaTiles.pendentes}` : ''}</small>
+                  </span>
+                </div>
+                <p className="bloco-nota">
+                  {vistaTiles.malhaM < vistaTiles.fonteM * 0.8
+                    ? <>A fonte tem ~{num(vistaTiles.fonteM)} m aqui: <strong>a malha está interpolando</strong>, não acrescentando dado.</>
+                    : <>A fonte tem ~{num(vistaTiles.fonteM)} m neste nível{vistaTiles.malhaM > vistaTiles.fonteM * 1.2 ? '; aproximar traz mais detalhe' : ''}.</>}
+                </p>
+                {est && (
+                  <div className="bloco-num">
+                    <span className="bloco-num-r">Estratos</span>
+                    <span className="bloco-num-v">
+                      {num(est.estratoM)} m
+                      <small>cada faixa da parede</small>
+                    </span>
+                  </div>
+                )}
+                <p className="bloco-nota">Aproxime a câmera: o terreno ganha detalhe onde você olha, até o limite da fonte.</p>
+              </div>
+            )}
             {/* ---- o que está na tela ---- */}
             {relevo && (
               <div className="bloco-res">
@@ -351,6 +513,50 @@ export const BlocoPanel: React.FC = () => {
               </div>
             )}
 
+            {/* ---- CAMADA: o que a cor do terreno mostra (passo 1) ---- */}
+            <div className="bloco-grupo">
+              <h3 className="bloco-h">Camada</h3>
+              <div className="bloco-seg bloco-seg-quebra" role="radiogroup" aria-label="Camada do terreno">
+                {CAMADAS_DO_PAINEL.map(([c, rotulo]) => (
+                  <button key={c} type="button" role="radio" aria-checked={camada === c}
+                    className={`bloco-seg-btn ${camada === c ? 'bloco-seg-on' : ''}`}
+                    onClick={() => setCamada(c)}>{rotulo}</button>
+                ))}
+              </div>
+              {camada === 'sombreamento' && (
+                <label className="bloco-lin" htmlFor="bl-sol">
+                  <span className="bloco-rot">Azimute do sol <output htmlFor="bl-sol">{azimute}°</output></span>
+                  <input id="bl-sol" type="range" min={0} max={359} step={1} value={azimute}
+                    onChange={(e) => setAzimute(Number(e.target.value))} aria-label="Azimute do sol" />
+                </label>
+              )}
+              {camada !== 'elevacao' && <LegendaDaAnalise camada={camada} sol={{ azimuteGraus: azimute, elevacaoGraus: 45 }} />}
+              {camada !== 'elevacao' && vistaAnalise.estado === 'calculando' && (
+                <p className="bloco-nota" role="status">Calculando a análise do recorte…{'progresso' in vistaAnalise && vistaAnalise.progresso ? ` ${vistaAnalise.progresso}` : ''}</p>
+              )}
+              {camada !== 'elevacao' && vistaAnalise.estado === 'erro' && (
+                <p className="bloco-ressalva" role="alert">Análise indisponível: {'mensagem' in vistaAnalise ? vistaAnalise.mensagem : ''}</p>
+              )}
+              {camada !== 'elevacao' && vistaAnalise.estado === 'pronta' && 'resumo' in vistaAnalise && vistaAnalise.resumo && (() => {
+                const r = vistaAnalise.resumo;
+                const f1 = (v: number | null) => v == null ? '—' : v.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+                return <>
+                  {/* O resumo vem dos float32 da análise, não da textura: a cor é
+                      quantizada em 8 bits, o número não. */}
+                  <p className="bloco-nota">
+                    Declividade média <strong>{f1(r.declividadeMedia)}°</strong> · mediana {f1(r.declividadeP50)}°
+                    {' '}· p90 {f1(r.declividadeP90)}° · máxima {f1(r.declividadeMaxima)}° <span>(ponderada por área)</span>
+                  </p>
+                  <BarraDeClasses fracoes={r.fracaoPorClasse} />
+                  <p className="bloco-nota">{vistaAnalise.texto}</p>
+                </>;
+              })()}
+            </div>
+
+            {/* ---- SISMOS: onde e a que profundidade (E9) ---- */}
+            <SismosDoRecorte cena={cena instanceof CenaPorTiles ? cena : null}
+              caixa={lat != null && lng != null ? caixaEmVolta(lat, lng, ladoKm) : null} />
+
             {/* ---- o TERRENO: altitude de verdade ---- */}
             <div className="bloco-grupo">
               <h3 className="bloco-h">Terreno</h3>
@@ -385,6 +591,12 @@ export const BlocoPanel: React.FC = () => {
                   ))}
                 </div>
               </div>
+              {POR_TILES && (
+                <p className="bloco-nota">
+                  O detalhe cresce onde a câmera está. Esta opção define <strong>quanto</strong> ele
+                  pode crescer: mais fino e mais tiles ao mesmo tempo em "Detalhe".
+                </p>
+              )}
 
               {/* A PERGUNTA QUE O NÚMERO SOZINHO NÃO RESPONDE.
                   "Amostra de 12 m" parece precisão de 12 m. Num terreno
@@ -514,7 +726,10 @@ export const BlocoPanel: React.FC = () => {
                   <span>Lâmina d'água no nível do mar</span>
                 </label>
               )}
-              {est?.temAgua && agua && (
+              {POR_TILES && est?.temAgua && agua && (
+                <p className="bloco-nota">A lâmina d'água usa a máscara da amostra do recorte, com limiar fixo neste modo.</p>
+              )}
+              {!POR_TILES && est?.temAgua && agua && (
                 <>
                   <label className="bloco-lin" htmlFor="bl-mar">
                     <span className="bloco-rot">

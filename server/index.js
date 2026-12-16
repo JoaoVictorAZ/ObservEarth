@@ -1,12 +1,23 @@
 import express from "express";
 import { metered, registerBudgetRoutes, report as budgetReport } from "./budget.js";
+import { tileEmDisco } from "./tilesEmDisco.js";
+import { construirTileDeEstradas } from "./estradas.js";
+import { construirTileDeAreas } from "./areas.js";
+import { enviarBinario } from "./respostaBin.js";
+import { tileDeRelevo, DEM } from "./relevoFonte.js";
+import { placaNaCaixa, regioesLocais, CITACAO as SLAB2_CITACAO } from "./slab2.js";
+import { arquivosGebco, misturarTile, situacaoGebco } from "./gebco.js";
+import { normalDoTile } from "./relevoTiles.js";
+import { fundoDoAncestral } from "./fundoDoMar.js";
+import { consultaDaCaixa, urlDaContagem, urlDosEventos, lerCsvDoUsgs, DESDE, MAGNITUDE_MINIMA, TETO_EVENTOS } from "./sismos.js";
 import { reportKeys, keysStatus } from "./keys.js";
-import { fetchFires } from "./fires.js";
+import { fetchFires, FONTES_FIRMS, FONTE_FIRMS_PADRAO } from "./fires.js";
 import { openStore, cacheGet, cacheSet, cachePrune, cacheDropStale, archive, archiveStats } from "./store.js";
 import { buildWindGrid, gfsStatus, windKey, WIND_KEY_PREFIX, WIND_KEY_CURRENT, WIND_SCHEMA } from "./wind.js";
 import { startPrecompute, registerPrecomputeRoutes } from "./precompute.js";
 import { forecastTimeline } from "./forecast.js";
-import { buildField, fieldCatalog } from "./fields.js";
+import { buildField, fieldCatalog, FIELDS } from "./fields.js";
+import { gradeDoCampo, renderizarTileDoCampo, tileDoCampoValido } from "./campoTiles.js";
 import { buildCampo } from "./campo.js";
 import { buildIsobars } from "./isobars.js";
 import { buscarSerie } from "./timeseries.js";
@@ -65,6 +76,7 @@ function cached(key, ttl, producer) {
   return value;
 }
 const HOUR = 3600e3;
+const DAY = 24 * HOUR;
 
 // ======================================================================
 // 1. IMAGERY (NASA GIBS)
@@ -203,7 +215,7 @@ app.get("/api/tile/:id/:z/:y/:x", async (req, res) => {
 
   try {
     const chave = `tile:${id}:${built.time}:${req.params.z}/${req.params.y}/${req.params.x}`;
-    const img = await cached(chave, 6 * HOUR, async () => {
+    const baixar = async () => {
       const r = await metered("nasa-gibs", 1, () => fetch(built.url));
       if (!r.ok) throw new Error(`GIBS HTTP ${r.status}`);
       const buf = Buffer.from(await r.arrayBuffer());
@@ -212,7 +224,16 @@ app.get("/api/tile/:id/:z/:y/:x", async (req, res) => {
       // veria um tile vazio, indistinguível de oceano sem dado.
       if (buf.subarray(0, 5).toString() === "<?xml") throw new Error(`sem imagem em ${built.time}`);
       return buf;
-    });
+    };
+    // DATA FECHADA VAI PARA O DISCO. (26/09/2026) `cached` guarda Buffer só
+    // na memória, com 120 entradas: uma tela de imagem passa disso, e cada
+    // aproximação rebaixava os mesmos tiles. O dia de hoje e os dois
+    // anteriores ainda recebem passagens (NRT), e ficam na memória com 6 h;
+    // daí para trás a imagem não muda mais, e um arquivo por tile basta.
+    const fechada = String(built.time).slice(0, 10) < new Date(Date.now() - 3 * DAY).toISOString().slice(0, 10);
+    const img = fechada
+      ? await tileEmDisco(`gibs/${id}/${String(built.time).slice(0, 10)}/${req.params.z}/${req.params.y}/${req.params.x}.png`, baixar)
+      : await cached(chave, 6 * HOUR, baixar);
     res.set("Content-Type", "image/png");
     res.set("Cache-Control", "public, max-age=21600");
     res.set("X-Imagery-Time", built.time);
@@ -227,11 +248,139 @@ app.get("/api/tile/:id/:z/:y/:x", async (req, res) => {
 });
 
 // ----------------------------------------------------------------------
+// MAPA DE BASE — o chão do globo e do mapa plano, por tiles
+// ----------------------------------------------------------------------
+// A base era UMA imagem do mundo com 4096 px: 9,8 km por pixel, fixo. Aqui ela
+// vira pirâmide. Mosaico Sentinel-2 sem nuvens da EOX, na grade WGS84 -- a
+// MESMA do projeto (nível 0 = dois tiles de 180°), então z/y/x passam direto.
+// Nível 13 = ~9,5 m/px, a resolução nativa; acima disso seria ampliar pixel.
+// Licença CC BY-NC-SA 4.0 (não comercial) -- a atribuição vai na tela.
+const BASE_ANO = 2025, BASE_NIVEL_MAX = 13;
+app.get("/api/base/satelite/:z/:y/:x", async (req, res) => {
+  const z = Number(req.params.z), y = Number(req.params.y), x = Number(req.params.x);
+  if (![z, y, x].every(Number.isInteger) || z < 0 || z > BASE_NIVEL_MAX || y < 0 || y >= 2 ** z || x < 0 || x >= 2 ** (z + 1)) {
+    return res.status(400).json({ error: "tile fora da grade", code: "TILE_RANGE" });
+  }
+  try {
+    // Em DISCO, e não em `cached`: ver server/tilesEmDisco.js.
+    const img = await tileEmDisco(`s2-${BASE_ANO}/${z}/${y}/${x}.jpg`, async () => {
+      const url = `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-${BASE_ANO}/default/WGS84/${z}/${y}/${x}.jpg`;
+      const r = await metered("eox-s2cloudless", 1, () => fetch(url, { headers: { "User-Agent": "ObservEarth/0.1 (projeto academico)" } }));
+      if (!r.ok) throw new Error(`EOX HTTP ${r.status}`);
+      return Buffer.from(await r.arrayBuffer());
+    });
+    res.set("Content-Type", "image/jpeg");
+    res.set("Cache-Control", "public, max-age=2592000");
+    res.send(img);
+  } catch (e) {
+    res.status(502).json({ error: String(e.message ?? e), code: "BASE_ERROR" });
+  }
+});
+
+// O RELEVO DO MAPA DE BASE, como normal por tile. Ver server/relevoTiles.js.
+app.get("/api/base/normal/:z/:y/:x", async (req, res) => {
+  const z = Number(req.params.z), y = Number(req.params.y), x = Number(req.params.x);
+  if (![z, y, x].every(Number.isInteger) || z < 0 || z > BASE_NIVEL_MAX || y < 0 || y >= 2 ** z || x < 0 || x >= 2 ** (z + 1)) {
+    return res.status(400).json({ error: "tile fora da grade", code: "TILE_RANGE" });
+  }
+  try {
+    const img = await tileEmDisco(`normal-v1/${z}/${y}/${x}.png`, async () => {
+      // Os tiles de elevação vêm pela MESMA rota que o resto do projeto usa,
+      // então o cache e a cota do provedor são os mesmos.
+      const ler = async (zm, ty, tx) => {
+        if (!tileMercatorValido(String(zm), String(ty), String(tx))) return null;
+        try {
+          return await terrenoEmDisco(zm, ty, tx);
+        } catch { return null; }   // sem cobertura: o pixel sai como "sem dado"
+      };
+      const { png } = await normalDoTile(z, y, x, ler);
+      return png;
+    });
+    res.set("Content-Type", "image/png");
+    res.set("Cache-Control", "public, max-age=2592000");
+    res.send(img);
+  } catch (e) {
+    res.status(502).json({ error: String(e.message ?? e), code: "NORMAL_ERROR" });
+  }
+});
+
+// ----------------------------------------------------------------------
 // RELEVO E BATIMETRIA — elevação em metros, não imagem sombreada
 // ----------------------------------------------------------------------
 
 
 const TERRENO = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+
+/**
+ * O TILE DE ELEVAÇÃO EM DISCO, como os do mapa de base. (26/09/2026)
+ *
+ * Estava em `cached`, que para Buffer só tem a memória -- 120 entradas. Um
+ * recorte 3D passa disso sozinho, então o mesmo tile voltava a ser baixado a
+ * cada poucos minutos e a cada reinício: 3.679 pedidos ao S3 em 26/09, lidos
+ * na tabela api_usage. Isso fere a regra de 1/4 da cota (CLAUDE.md) e é o
+ * que expõe o recorte a falhas de rede à toa. O relevo não muda: um arquivo
+ * por tile, para sempre, em data/tiles/terrarium.
+ */
+/**
+ * O mar do tile trocado pelo GEBCO, quando há GeoTIFF que o cubra. Ver
+ * server/gebco.js. O misturado vai para o disco sob a ASSINATURA dos arquivos
+ * do GEBCO: acrescentar um tile novo muda o diretório, e nada velho é servido.
+ */
+/**
+ * O mar em zero exato preenchido pelo ancestral que tem fundo. Ver
+ * server/fundoDoMar.js: o provedor devolve tiles constantes em zero no mar a
+ * partir do nível 11, e o recorte 3D, que vive do 11 ao 13, perdia o leito.
+ * O resultado vai para o disco; o tile sem zero nenhum fica num conjunto para
+ * não ser decodificado de novo nesta execução.
+ */
+const semZeros = new Set();
+async function comFundoDoMar(bruto, z, y, x, origem) {
+  const chave = `${origem}/${z}/${x}/${y}`;
+  if (Number(z) <= 10 || semZeros.has(chave)) return { img: bruto, fundo: null };
+  try {
+    let niveis = null;
+    const img = await tileEmDisco(`fundo-v1/${chave}.png`, async () => {
+      const r = await fundoDoAncestral(bruto, z, y, x, (za, ya, xa) => terrenoEmDisco(za, ya, xa));
+      if (!r) throw Object.assign(new Error("sem zeros"), { semZeros: true });
+      niveis = r.niveis;
+      return r.png;
+    });
+    return { img, fundo: niveis ? `ancestral-${niveis.join(",")}` : "ancestral" };
+  } catch (e) {
+    if (e?.semZeros) { semZeros.add(chave); if (semZeros.size > 200000) semZeros.clear(); }
+    else console.warn(`[fundo] tile ${z}/${x}/${y}: ${e.message}`);
+    return { img: bruto, fundo: null };
+  }
+}
+
+const semMistura = new Set();
+async function comBatimetriaGebco(bruto, z, y, x) {
+  const est = arquivosGebco();
+  if (!est.elevacao.length) return { img: bruto, fonte: "terrarium" };
+  const chave = `${est.assinatura}/${z}/${x}/${y}`;
+  if (semMistura.has(chave)) return { img: bruto, fonte: "terrarium" };
+  try {
+    const img = await tileEmDisco(`terrarium-gebco/${chave}.png`, async () => {
+      const m = misturarTile(bruto, Number(z), Number(x), Number(y));
+      if (!m) throw Object.assign(new Error("sem mistura"), { semMistura: true });
+      return m.png;
+    });
+    return { img, fonte: "terrarium+gebco" };
+  } catch (e) {
+    if (e?.semMistura) { semMistura.add(chave); if (semMistura.size > 50000) semMistura.clear(); }
+    else console.warn(`[gebco] tile ${z}/${x}/${y}: ${e.message}`);
+    return { img: bruto, fonte: "terrarium" };
+  }
+}
+
+function terrenoEmDisco(z, y, x) {
+  return tileEmDisco(`terrarium/${z}/${x}/${y}.png`, async () => {
+    const r = await metered("mapzen-terrain", 1, () => fetch(`${TERRENO}/${z}/${x}/${y}.png`));
+    if (r.status === 404) throw new Error("sem cobertura");
+    if (!r.ok) throw new Error(`terreno HTTP ${r.status}`);
+    return Buffer.from(await r.arrayBuffer());
+  });
+}
 
 app.get("/api/terrain/:z/:y/:x", async (req, res) => {
   const { z, y, x } = req.params;
@@ -240,15 +389,26 @@ app.get("/api/terrain/:z/:y/:x", async (req, res) => {
   }
 
   try {
-    const img = await cached(`terreno:${z}/${y}/${x}`, 7 * 24 * HOUR, async () => {
-      const r = await metered("mapzen-terrain", 1,
-        () => fetch(`${TERRENO}/${z}/${x}/${y}.png`));
-      if (r.status === 404) throw new Error("sem cobertura");
-      if (!r.ok) throw new Error(`terreno HTTP ${r.status}`);
-      return Buffer.from(await r.arrayBuffer());
-    });
+    // A FONTE DE ALTITUDE E TROCAVEL (OBS_DEM). O formato do tile nao muda --
+    // continua sendo Terrarium --, entao o navegador nao sabe a diferenca.
+    // Fonte que nao cobre aquele grau devolve null, e o Terrarium assume tile
+    // a tile: oceano e os graus que o GLO-30 Public ainda nao liberou.
+    // Ver server/relevoFonte.js para a medicao que escolheu o padrao.
+    const melhor = await tileDeRelevo(z, y, x).catch(() => null);
+    const cru = melhor ?? await terrenoEmDisco(z, y, x);
+    // O MAR SEM FUNDO, antes do GEBCO: o provedor zera o mar do nível 11 em
+    // diante, e o Copernicus/FABDEM tambem tem o mar em zero. Se houver GEBCO,
+    // a mistura dele vem depois e prevalece. Ver server/fundoDoMar.js.
+    const { img: bruto, fundo } = await comFundoDoMar(cru, z, y, x, melhor ? DEM : "terrarium");
+    const { img, fonte } = await comBatimetriaGebco(bruto, z, y, x);
     res.set("Content-Type", "image/png");
-    res.set("Cache-Control", "public, max-age=604800");
+    res.set("X-Batimetria", fonte);
+    res.set("X-Fundo", fundo ?? "proprio");
+    res.set("X-Dem", melhor ? DEM : "terrarium");
+    // REVALIDA em vez de guardar 7 dias: a mesma URL muda de conteúdo quando
+    // um GeoTIFF do GEBCO entra em data/gebco/. O ETag do Express devolve 304
+    // quando nada mudou, e o custo é uma leitura de disco.
+    res.set("Cache-Control", "no-cache");
     res.send(img);
   } catch (e) {
     const msg = String(e.message ?? e);
@@ -307,14 +467,28 @@ app.get("/api/wind", async (req, res) => {
       buildWindGrid(fetch, dateStr, hour)
     );
 
+    // A GRADE DE VENTO E O MAIOR OBJETO QUE ESTE SERVIDOR ENTREGA, e ate
+    // 15/10/2026 ela saia sem compressao nenhuma. Medido na primeira carga do
+    // aplicativo: /api/wind era 18,2 MB dos 23,5 MB baixados -- 78% de tudo.
+    //
+    // Mede-se bem porque e campo numerico suave: valores vizinhos no espaco
+    // sao valores parecidos em bytes, que e onde o deflate brilha (a mesma
+    // razao do filtro "Sub" do PNG, ver server/png.js).
+    //
+    //   binario   8,9 MB -> 3,9 MB   (56% menor)
+    //   JSON     39,3 MB -> 5,9 MB   (85% menor)
+    //
+    // O JSON e so o recuo de compatibilidade de src/windBin.ts -- o cliente
+    // atual sempre pede binario --, mas 39 MB sem compressao num caminho que
+    // ainda existe e uma mina esperando ser pisada.
+    res.set("X-Wind-Points", String(grid.nx * grid.ny));
     if (String(req.query.fmt) === "bin") {
-      const buf = empacotar(grid);
-      res.set("Content-Type", "application/octet-stream");
-      res.set("Cache-Control", "public, max-age=3600");
-      res.set("X-Wind-Points", String(grid.nx * grid.ny));
-      return res.send(buf);
+      return enviarBinario(req, res, empacotar(grid),
+        { chave: `wind:${windKey(dateStr, hour)}`, maxAge: 3600 });
     }
-    res.json(grid);
+    return enviarBinario(req, res, Buffer.from(JSON.stringify(grid)),
+      { chave: `wind-json:${windKey(dateStr, hour)}`, maxAge: 3600,
+        tipo: "application/json; charset=utf-8" });
   } catch (e) {
     console.error(`[wind] erro para ${dateStr} ${hour}h:`, e.message);
     res.status(e.status ?? 502).json({ error: e.message, code: e.code });
@@ -483,7 +657,7 @@ app.get("/api/fields/:id", async (req, res) => {
   const dateStr = String(req.query.date ?? new Date().toISOString().slice(0, 10));
   const hour = Math.max(0, Math.min(23, Number(req.query.hour) || 12));
   try {
-    const built = await cached(`field:${id}:${dateStr}:${hour}`, 9 * HOUR, () => buildField(fetch, id, dateStr, hour));
+    const built = await cached(`field:${id}:${dateStr}:${hour}`, 9 * HOUR, () => buildField(fetch, id, dateStr, hour, new Date(), gradeDoCampo));
     res.set("Content-Type", "image/png");
     res.set("Cache-Control", "public, max-age=21600");
     res.set("X-Field-Dataset", built.meta.dataset);
@@ -492,7 +666,7 @@ app.get("/api/fields/:id", async (req, res) => {
   } catch (e) {
     try {
       const today = new Date().toISOString().slice(0, 10);
-      const fallback = await cached(`field:${id}:${today}:12`, 9 * HOUR, () => buildField(fetch, id, today, 12));
+      const fallback = await cached(`field:${id}:${today}:12`, 9 * HOUR, () => buildField(fetch, id, today, 12, new Date(), gradeDoCampo));
       res.set("Content-Type", "image/png");
       res.send(fallback.png);
     } catch {
@@ -501,12 +675,42 @@ app.get("/api/fields/:id", async (req, res) => {
   }
 });
 
+// O CAMPO EM TILES, que acompanham o zoom (server/campoTiles.js). A grade vem
+// do mesmo lugar do PNG global: uma ida ao GFS por campo, data e hora.
+const tilesDeCampo = new Map();   // chave -> PNG pronto (LRU)
+app.get("/api/fields/:id/tile/:z/:y/:x", async (req, res) => {
+  const { id } = req.params;
+  const z = Number(req.params.z), y = Number(req.params.y), x = Number(req.params.x);
+  if (!FIELDS[id]) return res.status(404).json({ error: `campo desconhecido: ${id}`, code: "UNKNOWN_FIELD" });
+  if (!tileDoCampoValido(z, y, x)) return res.status(400).json({ error: "tile fora da grade", code: "TILE_RANGE" });
+  const dateStr = String(req.query.date ?? new Date().toISOString().slice(0, 10));
+  const hour = Math.max(0, Math.min(23, Number(req.query.hour) || 12));
+  const chave = `${id}|${dateStr}|${hour}|${z}/${y}/${x}`;
+  try {
+    let png = tilesDeCampo.get(chave);
+    if (!png) {
+      // A mesma volta do PNG global: data ou hora fora do alcance do GFS
+      // cai para hoje às 12 UTC, em vez de deixar a camada vazia.
+      const grade = await gradeDoCampo(fetch, id, dateStr, hour).catch(() =>
+        gradeDoCampo(fetch, id, new Date().toISOString().slice(0, 10), 12));
+      png = renderizarTileDoCampo(grade.spec, grade, z, y, x).png;
+      tilesDeCampo.set(chave, png);
+      if (tilesDeCampo.size > 600) tilesDeCampo.delete(tilesDeCampo.keys().next().value);
+    }
+    res.set("Content-Type", "image/png");
+    res.set("Cache-Control", "public, max-age=21600");
+    res.send(png);
+  } catch (e) {
+    res.status(e.status ?? 502).json({ error: e.message, code: e.code });
+  }
+});
+
 app.get("/api/fields/:id/meta", async (req, res) => {
   const { id } = req.params;
   const dateStr = String(req.query.date ?? new Date().toISOString().slice(0, 10));
   const hour = Math.max(0, Math.min(23, Number(req.query.hour) || 12));
   try {
-    const built = await cached(`field:${id}:${dateStr}:${hour}`, 9 * HOUR, () => buildField(fetch, id, dateStr, hour));
+    const built = await cached(`field:${id}:${dateStr}:${hour}`, 9 * HOUR, () => buildField(fetch, id, dateStr, hour, new Date(), gradeDoCampo));
     res.json(built.meta);
   } catch (e) { res.status(e.status ?? 502).json({ error: e.message, code: e.code }); }
 });
@@ -549,6 +753,55 @@ registerGeoRoutes(app);
 // depende de Spark nem de nuvem; ver server/estacoes.js.
 registrarRotasEstacoes(app);
 
+// O QUE HÁ DE GEBCO EM DISCO, para o painel declarar a fonte do fundo do mar.
+app.get("/api/gebco", (_req, res) => {
+  try { res.json({ ok: true, ...situacaoGebco() }); }
+  catch (e) { res.status(500).json({ ok: false, error: String(e.message ?? e) }); }
+});
+
+// A PLACA EM SUBDUCÇÃO (Slab2 da USGS), do disco. Ver server/slab2.js.
+app.get("/api/slab2", (req, res) => {
+  const q = ["s", "w", "n", "e"].map((k) => Number(req.query[k]));
+  if (!q.every(Number.isFinite) || q[0] >= q[2] || q[1] >= q[3]) return res.status(400).json({ ok: false, error: "caixa inválida" });
+  try {
+    const regioes = placaNaCaixa({ sul: q[0], oeste: q[1], norte: q[2], leste: q[3] });
+    res.set("Cache-Control", "public, max-age=86400");
+    res.json({ ok: true, fonte: "USGS Slab2 (Hayes, 2018)", citacao: SLAB2_CITACAO,
+      disponiveis: regioesLocais().map((r) => r.regiao), regioes });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message ?? e) });
+  }
+});
+
+// ESTRADAS DO OPENSTREETMAP, na mesma grade e no mesmo formato das
+// fronteiras. Ver server/estradas.js.
+app.get("/api/estradas/:z/:y/:x", async (req, res) => {
+  try {
+    const buf = await construirTileDeEstradas(fetch, (fn) => metered("openfreemap", 1, fn),
+      req.params.z, req.params.y, req.params.x);
+    // Comprimido: medido 58% menor neste formato. Ver server/respostaBin.js.
+    return enviarBinario(req, res, buf,
+      { chave: `estradas:${req.params.z}/${req.params.y}/${req.params.x}` });
+  } catch (e) {
+    res.status(e.status ?? 502).json({ error: String(e.message ?? e), code: e.code ?? "ESTRADAS" });
+  }
+});
+
+// AREA DO OPENSTREETMAP: unidade de conservacao, terra indigena, mancha
+// urbana, cobertura e hidrografia. Formato proprio (areas-v1), porque
+// triangulo precisa de indice e o das fronteiras e de polilinha.
+// Ver server/areas.js.
+app.get("/api/areas/:z/:y/:x", async (req, res) => {
+  try {
+    const buf = await construirTileDeAreas(fetch, (fn) => metered("openfreemap", 1, fn),
+      req.params.z, req.params.y, req.params.x);
+    return enviarBinario(req, res, buf,
+      { chave: `areas:${req.params.z}/${req.params.y}/${req.params.x}` });
+  } catch (e) {
+    res.status(e.status ?? 502).json({ error: String(e.message ?? e), code: e.code ?? "AREAS" });
+  }
+});
+
 app.get("/api/fronteiras/:z/:y/:x", async (req, res) => {
   const bbox = bboxDoTile(req.params.z, req.params.y, req.params.x);
   if (!bbox) {
@@ -564,10 +817,10 @@ app.get("/api/fronteiras/:z/:y/:x", async (req, res) => {
       7 * 24 * HOUR,
       () => construirFronteiras(fetch, z, [oeste, sul, leste, norte], margem),
     );
-    res.set("Content-Type", "application/octet-stream");
-    // Fronteira é dado estático: uma semana de cache é conservador.
-    res.set("Cache-Control", "public, max-age=604800");
-    res.send(buf);
+    // Fronteira é dado estático: uma semana de cache é conservador. O tile
+    // vazio tem 50 bytes e passa sem gzip -- ver MINIMO_GZIP.
+    return enviarBinario(req, res, buf,
+      { chave: `fronteira:${z}/${req.params.y}/${req.params.x}` });
   } catch (e) {
     res.status(502).json({ error: String(e.message ?? e), code: "FRONTEIRA" });
   }
@@ -734,6 +987,75 @@ app.get("/api/quakes", async (req, res) => {
     });
     res.json(data);
   } catch (e) { res.status(200).json([]); }
+});
+
+// Catálogo de UMA REGIÃO, com profundidade, para o recorte 3D. Ver server/sismos.js.
+app.get("/api/sismos", async (req, res) => {
+  let q;
+  try { q = consultaDaCaixa(req.query); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+  try {
+    const out = await cached(`sismos:${q}`, DAY, async () => {
+      const rc = await metered("usgs", 1, () => fetch(urlDaContagem(q)));
+      if (!rc.ok) throw new Error(`USGS HTTP ${rc.status}`);
+      const total = Number((await rc.text()).trim());
+      // Contagem zero é resposta, não falha: o interior de placa é assim.
+      if (total === 0) return { total: 0, eventos: [] };
+      const r = await metered("usgs", 1, () => fetch(urlDosEventos(q)));
+      if (!r.ok) throw new Error(`USGS HTTP ${r.status}`);
+      return { total, eventos: lerCsvDoUsgs(await r.text()) };
+    });
+    res.json({ ok: true, desde: DESDE, magnitudeMinima: MAGNITUDE_MINIMA, teto: TETO_EVENTOS, ...out });
+  } catch (e) {
+    // Aqui, ao contrário de /api/quakes, erro é erro: lista vazia diria
+    // "nenhum sismo", que é uma afirmação sobre a Terra, não sobre a rede.
+    res.status(502).json({ ok: false, error: e.message });
+  }
+});
+
+// ======================================================================
+// 6.1 CICLONES TROPICAIS ATIVOS (NHC / NOAA)
+// ======================================================================
+// A fonte oficial do National Hurricane Center, sem chave: a lista das
+// tempestades ativas do Atlântico e do Pacífico Leste, com posição, vento
+// máximo e pressão central.
+//
+// O QUE SE PERDE, e vai escrito: o NHC cobre as duas bacias do lado americano.
+// Tufões do Pacífico Oeste (JTWC/JMA) e ciclones do Índico não estão aqui, e a
+// ausência de um ponto no mapa não significa mar calmo naquelas bacias.
+//
+// Cache de 15 minutos: os avisos do NHC saem de 6 em 6 horas, com
+// intermediários de 3 em 3. Pedir mais que isso é gastar cota para receber o
+// mesmo texto.
+const CLASSE_CICLONE = { TD: "depressão tropical", TS: "tempestade tropical", HU: "furacão",
+  STD: "depressão subtropical", STS: "tempestade subtropical", PTC: "ciclone pós-tropical", TY: "tufão" };
+app.get("/api/ciclones", async (req, res) => {
+  try {
+    const lista = await cached("ciclones:nhc", 15 * 60e3, async () => {
+      const r = await metered("noaa-nhc", 1, () => fetch("https://www.nhc.noaa.gov/CurrentStorms.json",
+        { headers: { "User-Agent": "ObservEarth/0.1 (projeto academico)" } }));
+      if (!r.ok) throw new Error(`NHC HTTP ${r.status}`);
+      const j = await r.json();
+      return (j.activeStorms ?? []).map((s) => ({
+        id: s.id,
+        nome: s.name ?? null,
+        lat: Number(s.latitudeNumeric),
+        lng: Number(s.longitudeNumeric),
+        // O vento vem em NÓS, que é a unidade da escala Saffir-Simpson.
+        ventoNos: Number(s.intensity),
+        pressaoHpa: Number(s.pressure) || null,
+        classe: CLASSE_CICLONE[s.classification] ?? s.classification ?? null,
+        rumoGraus: Number.isFinite(s.movementDir) ? s.movementDir : null,
+        velocidadeNos: Number.isFinite(s.movementSpeed) ? s.movementSpeed : null,
+        atualizado: s.lastUpdate ?? null,
+        bacia: /^al/i.test(s.id ?? "") ? "Atlântico" : /^ep/i.test(s.id ?? "") ? "Pacífico Leste" : null,
+      })).filter((s) => Number.isFinite(s.lat) && Number.isFinite(s.lng) && Number.isFinite(s.ventoNos));
+    });
+    res.json({ ok: true, fonte: "NOAA / National Hurricane Center", cobertura: "Atlântico e Pacífico Leste", ciclones: lista });
+  } catch (e) {
+    // Erro é erro: lista vazia diria "não há ciclone no mundo", que é uma
+    // afirmação sobre o planeta, e não sobre a rede.
+    res.status(502).json({ ok: false, error: String(e.message ?? e) });
+  }
 });
 
 // ======================================================================
@@ -903,7 +1225,9 @@ registerBudgetRoutes(app);
 app.get("/api/fires", async (req, res) => {
   const date = String(req.query.date ?? new Date().toISOString().slice(0, 10));
   const days = Number(req.query.days) || 1;
-  const source = String(req.query.source ?? "VIIRS_SNPP_NRT");
+  const source = String(req.query.source ?? FONTE_FIRMS_PADRAO);
+  // Recusada ANTES do medidor: fonte inválida não gasta cota.
+  if (!FONTES_FIRMS.includes(source)) return res.status(400).json({ error: "fonte FIRMS desconhecida", code: "BAD_SOURCE", aceitas: FONTES_FIRMS });
   try {
     const data = await cached(`fires:${source}:${date}:${days}`, HOUR, () =>
       metered("nasa-firms", 1, () => fetchFires(fetch, date, days, source))
@@ -1163,6 +1487,22 @@ const server = app.listen(PORT, () => {
   console.log(`\n  diagnóstico: /api/keys · /api/budget · /api/store · /api/precompute\n`);
   startPrecompute(fetch);
 });
+
+// A CORRIDA DO SOCKET OCIOSO. (23/09/2026)
+//
+// O agente com keep-alive do proxy (ver vite.config.ts) resolveu a resposta
+// truncada, e abriu outra: o Express fecha o socket ocioso em 5 s (padrao do
+// Node), o proxy nao sabe, manda a proxima requisicao pelo socket que acabou
+// de morrer e recebe ECONNRESET -- que o Vite entrega ao navegador como 500.
+// Nas capturas de 23/09 isso derrubava de 2 a 5 tiles de fronteira ou de base
+// por vista, sempre em RAJADA, que e quando ha socket ocioso a reusar.
+//
+// A saida e uma ordem entre os dois relogios: quem fecha e SEMPRE o cliente.
+// Aqui o servidor segura o socket por 72 s; la o agente o destroi aos 30 s.
+// headersTimeout tem que passar de keepAliveTimeout, senao o Node corta o
+// socket no meio do cabecalho de uma requisicao lenta.
+server.keepAliveTimeout = 72_000;
+server.headersTimeout = 75_000;
 
 server.on("error", (err) => {
   if (err.code === "EADDRINUSE") {

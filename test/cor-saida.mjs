@@ -29,9 +29,28 @@
 // VELOCIDADE em texturas de float, e converter esses números destruiria o dado
 // — é o mesmo motivo pelo qual máscara de dado precisa de `NoColorSpace`.
 //
-// Por isso o teste não exige o chunk: exige uma DECISÃO. Ou o shader inclui
-// `<colorspace_fragment>`, ou declara `// saida: dado` e diz por quê. O que
-// não se aceita é o silêncio, porque foi o silêncio que escondeu o defeito.
+// -----------------------------------------------------------------------------
+// E A COR QUE JÁ ESTÁ NO ESPAÇO DE EXIBIÇÃO
+// -----------------------------------------------------------------------------
+// Há um terceiro caso, e ignorá-lo foi o que manteve onze shaders numa lista de
+// dívida por dias.
+//
+// O chunk desfaz uma ida ao espaço linear. Ele só é necessário onde essa ida
+// ACONTECEU. `sRGBparaLinear` existe em exatamente dois arquivos do projeto —
+// `bloco/cena.ts` e `malha/malha3d.ts` — e era nesses dois que faltava a volta.
+//
+// Os demais shaders repassam textura ou usam cores literais escolhidas olhando
+// a tela. Eles nunca saíram do espaço de exibição, e incluir o chunk neles os
+// CLAREARIA indevidamente. Escrever cru ali é a decisão certa.
+//
+// Então são três declarações possíveis, e o teste exige uma delas:
+//
+//   <colorspace_fragment>   o shader trabalha em LINEAR e precisa da volta
+//   // saida: dado          não é cor: posição, velocidade, máscara
+//   // saida: direta        é cor, e já está no espaço de exibição
+//
+// O que não se aceita é o silêncio, porque foi o silêncio que escondeu o
+// defeito.
 // -----------------------------------------------------------------------------
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -73,25 +92,23 @@ function blocosDeShader(texto) {
 }
 
 /**
- * A CATRACA, E POR QUE ELA EXISTE EM VEZ DE UM CONSERTO GERAL.
+ * A CATRACA, AGORA VAZIA — e como ela esvaziou.
  *
- * Achei o defeito em dois lugares e **medi os dois**: `src/bloco/cena.ts` e
- * `src/malha/malha3d.ts`, que pintam a partir de `sRGBparaLinear` e escreviam
- * sem converter de volta. Esses estão corrigidos.
+ * Por dias esta lista teve três arquivos e onze shaders, com a justificativa de
+ * que eu não os tinha examinado e não incluiria o chunk no escuro. A prudência
+ * estava certa; o que faltava era o critério que dispensa o exame caso a caso.
  *
- * Os arquivos abaixo também escrevem `gl_FragColor` sem declarar nada, e eu
- * **não examinei** cada um. Sair incluindo o chunk neles seria mexer na
- * aparência de coisas que hoje parecem certas, no escuro — exatamente o erro
- * que este arquivo existe para combater.
+ * Ele é simples: **o chunk desfaz uma ida ao espaço linear, e só é preciso onde
+ * essa ida aconteceu.** `sRGBparaLinear` aparece em exatamente dois arquivos do
+ * projeto, e eram os dois que estavam errados. Os onze restantes nunca
+ * converteram nada — repassam textura ou usam cor literal — e escrever cru
+ * neles é coerente.
  *
- * Então eles ficam listados: visíveis, com nome, e a lista não pode crescer.
- * Arquivo novo tem que decidir. Isto é dívida declarada, não permissão.
+ * Uma pergunta respondível sobre o código valeu mais que onze inspeções
+ * visuais. Mantenho a estrutura da lista: arquivo novo continua tendo que
+ * decidir, e a lista pode voltar a ter nome se alguém precisar de prazo.
  */
-const A_EXAMINAR = new Map([
-  ["src/globe.ts", "textura de satélite e rastro de vento; conferir se a saída já está em sRGB"],
-  ["src/mapa2d.ts", "seis shaders do mapa plano; mesma conferência do globo"],
-  ["src/windGPU.ts", "dois escrevem POSIÇÃO e VELOCIDADE em textura float — esses são dado, não cor"],
-]);
+const A_EXAMINAR = new Map([]);
 
 for (const caminho of arquivos(SRC)) {
   const texto = readFileSync(caminho, "utf8");
@@ -106,18 +123,22 @@ for (const caminho of arquivos(SRC)) {
 
     const converte = corpo.includes("<colorspace_fragment>");
     const declaraDado = /\/\/\s*saida:\s*dado/.test(corpo);
+    const declaraDireta = /\/\/\s*saida:\s*direta/.test(corpo);
+    const declaracoes = [converte, declaraDado, declaraDireta].filter(Boolean).length;
 
-    if (converte && declaraDado) {
-      falhas.push(`${onde}: declara 'saida: dado' E inclui o chunk de cor — ` +
-                  "escolha um; dado convertido deixa de ser dado");
-    } else if (!converte && !declaraDado) {
+    if (declaracoes > 1) {
+      falhas.push(`${onde}: mais de uma declaração de saída ao mesmo tempo — ` +
+                  "escolha uma. Dado convertido deixa de ser dado, e cor já " +
+                  "exibível convertida de novo sai clara demais.");
+    } else if (declaracoes === 0) {
       if (isento) { avisos.push(`${onde} — ${isento}`); continue; }
-      falhas.push(`${onde}: escreve gl_FragColor sem <colorspace_fragment> e ` +
-                  "sem declarar '// saida: dado'.\n" +
-                  "        Se produz COR, inclua o chunk — ShaderMaterial não o " +
-                  "recebe sozinho.\n" +
-                  "        Se produz DADO (posição, velocidade, máscara), " +
-                  "escreva '// saida: dado' com o motivo.");
+      falhas.push(`${onde}: escreve gl_FragColor sem declarar o que produz.\n` +
+                  "        <colorspace_fragment>  cor calculada em LINEAR " +
+                  "(veio de sRGBparaLinear ou de iluminação em linear)\n" +
+                  "        // saida: dado        posição, velocidade, máscara — " +
+                  "converter destruiria o número\n" +
+                  "        // saida: direta      cor que já está no espaço de " +
+                  "exibição: textura repassada ou literal");
     }
   }
 }
@@ -160,42 +181,111 @@ for (const [arq, porque] of [
 // A verificação é sintática e grosseira: qualquer crase entre a abertura e o
 // fechamento de um bloco de shader é suspeita. `${}` é interpolação legítima e
 // não usa crase, então não há falso positivo a tratar.
+//
+// A OITAVA OCORRÊNCIA PASSOU POR AQUI SEM SER VISTA, em 21/09/2026.
+//
+// A varredura só olhava blocos marcados com /* glsl */. Os shaders do terreno
+// por tiles são escritos como `vertexShader:` e `fragmentShader:` direto no
+// objeto do material, sem o marcador — e ficavam fora do alcance do teste
+// inteiro, inclusive da checagem de espaço de cor.
+//
+// A lição não é "marcar todo shader": é que um verificador com lista de
+// inscritos protege quem se inscreveu. Agora ele reconhece as duas formas.
 console.log("");
 for (const caminho of arquivos(SRC)) {
   const texto = readFileSync(caminho, "utf8");
   const rel = relative(RAIZ, caminho).replace(/\\/g, "/");
-  // Os blocos marcados com /* glsl */ são os shaders do projeto.
-  const re = /\/\* glsl \*\/\s*`([\s\S]*?)`;/g;
+  // Duas formas de escrever shader no projeto: o bloco marcado com /* glsl */
+  // e o campo do material. A abertura é o que se procura; o fim, NÃO.
+  //
+  // UMA EXPRESSÃO NÃO-GULOSA ATÉ A PRÓXIMA CRASE NÃO SERVE, e foi assim que a
+  // oitava ocorrência passou: a crase intrusa vira o fechamento do bloco, o
+  // conteúdo capturado fica limpo e o teste aprova exatamente o arquivo que
+  // não compila.
+  //
+  // A regra certa é sobre a PRIMEIRA crase depois da abertura: ou ela fecha o
+  // literal — e então vem seguida de `,`, `;`, `)` ou `}` — ou é intrusa. Não
+  // há terceira possibilidade, porque um shader não contém crase legítima.
+  const re = /(?:\/\* glsl \*\/\s*|(?:vertex|fragment)Shader\s*:\s*)`/g;
   let m;
   while ((m = re.exec(texto)) !== null) {
     n++;
-    const linha = texto.slice(0, m.index).split("\n").length;
-    const dentro = m[1].indexOf("`");
-    if (dentro >= 0) {
-      // A LINHA EXATA, e não a do começo do bloco.
-      //
-      // A primeira versão apontava para a abertura do shader, o que reproduzia
-      // em menor escala o problema que este teste existe para resolver: uma
-      // mensagem que manda a pessoa procurar no lugar errado. Um verificador
-      // que aponta mal é pior que nenhum, porque tem autoridade.
-      const exata = linha + m[1].slice(0, dentro).split("\n").length - 1;
-      const trecho = m[1].split("\n")[m[1].slice(0, dentro).split("\n").length - 1].trim();
-      falhas.push(`${rel}:${exata}: crase dentro do shader —\n` +
-                  `          ${trecho.slice(0, 76)}\n` +
-                  "        Em comentário GLSL, escreva o identificador sem crase: " +
-                  "ela encerra o template literal, e o erro do esbuild aparece " +
-                  "dezenas de linhas adiante, apontando para uma palavra inocente.");
-    }
+    const abre = m.index + m[0].length;
+    const fim = texto.indexOf("`", abre);
+    if (fim < 0) continue;
+    if (/^\s*[,;)}]/.test(texto.slice(fim + 1))) { re.lastIndex = fim + 1; continue; }
+
+    // A LINHA EXATA, e não a do começo do shader.
+    //
+    // A primeira versão apontava para a abertura do bloco, o que reproduzia em
+    // menor escala o problema que este teste existe para resolver: uma
+    // mensagem que manda a pessoa procurar no lugar errado. Um verificador que
+    // aponta mal é pior que nenhum, porque tem autoridade.
+    const exata = texto.slice(0, fim).split("\n").length;
+    const trecho = texto.split("\n")[exata - 1].trim();
+    falhas.push(`${rel}:${exata}: crase dentro do shader —\n` +
+                `          ${trecho.slice(0, 76)}\n` +
+                "        Em comentário GLSL, escreva o identificador sem crase: " +
+                "ela encerra o template literal, e o erro do esbuild aparece " +
+                "dezenas de linhas adiante, apontando para uma palavra inocente.");
+    re.lastIndex = fim + 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PARAMETER PROPERTY, QUE JÁ DERRUBOU TESTE TRÊS VEZES NESTE PROJETO.
+//
+// `constructor(private x: T)` é açúcar que GERA código. O modo de remoção de
+// tipos do Node — `--experimental-strip-types`, que metade da suíte usa — apaga
+// anotações sem transformar nada, e por isso REJEITA essa forma. O módulo
+// inteiro deixa de carregar.
+//
+// O estrago nunca fica onde o açúcar está. `bloco/cena.ts` derrubou
+// `test/bloco-rampa.mjs`, que só importa uma função de cor do mesmo arquivo e
+// não tem nada a ver com cenas. As notas em `src/pausa.ts` e
+// `src/forecastPlayer.ts` registram as duas ocorrências anteriores, e mesmo
+// assim o padrão voltou em dois módulos novos do terreno por tiles.
+//
+// Uma lição escrita em comentário não impede a terceira vez. Um teste impede.
+// A PRIMEIRA VERSÃO DESTA CHECAGEM ACUSOU OS PRÓPRIOS COMENTÁRIOS.
+//
+// Ela varria o arquivo inteiro com uma expressão regular, e as quatro
+// ocorrências que encontrou eram as NOTAS que explicam a regra — inclusive
+// esta. Um verificador que reprova a documentação da regra que ele verifica
+// não é rigoroso, é ruidoso, e ensina a ignorar o aviso.
+//
+// A varredura agora é por linha e pula as de comentário. Uma parameter
+// property real está sempre numa linha de código que abre `constructor(`.
+console.log("");
+for (const caminho of arquivos(SRC)) {
+  const texto = readFileSync(caminho, "utf8");
+  const rel = relative(RAIZ, caminho).replace(/\\/g, "/");
+  const linhas = texto.split("\n");
+  for (let i = 0; i < linhas.length; i++) {
+    const bruta = linhas[i].trim();
+    if (bruta.startsWith("//") || bruta.startsWith("*") || bruta.startsWith("/*")) continue;
+    const m = /constructor\s*\(\s*(private|public|protected|readonly)\b/.exec(linhas[i]);
+    if (!m) continue;
+    n++;
+    falhas.push(`${rel}:${i + 1}: parameter property no construtor (${m[1]}) —\n` +
+                `          ${bruta.slice(0, 76)}\n` +
+                "        Declare o campo e atribua no corpo: " +
+                "`--experimental-strip-types` recusa esta forma e derruba o " +
+                "módulo inteiro em teste.");
   }
 }
 
 if (falhas.length) {
-  console.log(`\n  ${falhas.length} shader(s) sem decisão declarada:\n`);
+  // O rótulo é genérico porque este arquivo já verifica três coisas: conversão
+  // de cor na saída do shader, crase dentro de template literal e parameter
+  // property. "shader(s) sem decisão declarada" mandava procurar no lugar
+  // errado nas duas últimas.
+  console.log(`\n  ${falhas.length} problema(s) de código a corrigir:\n`);
   for (const f of falhas) console.log(`    X  ${f}`);
   console.log("");
   process.exit(1);
 }
-console.log(`  ok  ${n} shaders varridos; nenhum caso novo sem decisão`);
+console.log(`  ok  ${n} verificações de shader, crase e construtor`);
 if (avisos.length) {
   console.log(`  --  ${avisos.length} pendente(s) de exame, em A_EXAMINAR:`);
   for (const a of avisos) console.log(`        ${a}`);

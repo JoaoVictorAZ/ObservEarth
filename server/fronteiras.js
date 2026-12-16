@@ -1,4 +1,5 @@
 import { alinhar4 } from "./windBin.js";
+import { lerNaturalEarth, arquivoDe } from "./naturalEarth.js";
 
 const CDN = "https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@master/geojson";
 const FONTES = {
@@ -86,11 +87,11 @@ function linhasDe(geom) {
 const memFonte = new Map();     // url -> GeoJSON
 const memNivel = new Map();     // "res|tol" -> [{ classe, pontos, bbox }]
 
+// O leitor é o de server/naturalEarth.js: disco, validação do corpo e
+// espelho. Ver lá o defeito de 15/10 ("429: Too Many Requests" com status 200).
 async function baixar(fetchImpl, url) {
   if (memFonte.has(url)) return memFonte.get(url);
-  const r = await fetchImpl(url, { signal: AbortSignal.timeout(60000) });
-  if (!r.ok) throw new Error(`Natural Earth HTTP ${r.status} em ${url}`);
-  const gj = await r.json();
+  const gj = await lerNaturalEarth(fetchImpl, arquivoDe(url));
   memFonte.set(url, gj);
   return gj;
 }

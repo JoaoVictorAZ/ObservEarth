@@ -331,6 +331,7 @@ export function PointChat({ lat, lng, date, hour, onFechar, onOrganizarJanelas }
               <label className="ptchat-campo">
                 <span>modelo</span>
                 <select
+                  aria-label="Modelo de linguagem"
                   value={modeloEscolhido?.id ?? ""}
                   disabled={progresso.fase === "baixando"}
                   onChange={(e) =>

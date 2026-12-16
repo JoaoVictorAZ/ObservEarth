@@ -24,6 +24,7 @@
 // -----------------------------------------------------------------------------
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import * as THREE from "three";
 import { ORDEM, ordemDoTile } from "../src/ordemDesenho.ts";
 import { NIVEL_MAX } from "../src/tiles.ts";
@@ -135,8 +136,13 @@ ok("a folga sobre a esfera existe, e é o que impede a cintilação", () => {
   // placas; muito mais e ela descola visivelmente do relevo no limbo. E é
   // justamente por NÃO ser coplanar que o teste de profundidade não cintila —
   // um raio igual ao da esfera seria exatamente o caso coplanar.
+  // Desde 27/09 a folga cai com o nível (globo/cascas.ts, elevacaoDeLinha):
+  // 0,25% no nível 0, onde os segmentos são longos, e a casca baixa perto do
+  // chão, para a linha não ficar acima da câmera.
   const RAIO = 100;
-  assert.ok(RAIO * 1.0025 - RAIO > 0.2, "a folga sumiu");
+  assert.ok(RAIO * 1.0025 - RAIO > 0.2, "a folga do nível 0 sumiu");
+  const g = readFileSync(new URL("../src/globe.ts", import.meta.url), "utf8");
+  assert.ok(/elevacao: \(z\) => elevacaoDeLinha\(CASCA\.fronteiras, z\)/.test(g), "a fronteira do globo perdeu a elevação por nível");
 });
 
 // O limbo é uma esfera MAIOR que o planeta, desenhada pelas faces de trás. Se

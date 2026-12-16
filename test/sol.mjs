@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { pontoSubsolar, declinacao, vetorSolar, diaDoAno, OBLIQUIDADE } from "../src/globo/sol.ts";
+import { instanteDaLinhaDoTempo, pontoSubsolar, declinacao, vetorSolar, diaDoAno, OBLIQUIDADE } from "../src/globo/sol.ts";
 
 let n = 0, mal = 0;
 const ok = (nome, fn) => {
@@ -101,6 +102,34 @@ ok("bissexto tem 366", () => {
   assert.equal(diaDoAno(new Date(Date.UTC(2024, 11, 31))), 366);
   assert.equal(diaDoAno(new Date(Date.UTC(2026, 11, 31))), 365);
   assert.equal(diaDoAno(new Date(Date.UTC(2026, 0, 1))), 1);
+});
+
+console.log("\no terminador segue a linha do tempo");
+
+ok("dia e hora da linha do tempo viram o instante UTC exato", () => {
+  assert.equal(instanteDaLinhaDoTempo("2026-09-21", 21).toISOString(), "2026-09-21T21:00:00.000Z");
+  assert.equal(instanteDaLinhaDoTempo("2026-09-21", 22.5).toISOString(), "2026-09-21T22:30:00.000Z");
+  assert.equal(instanteDaLinhaDoTempo("2026-12-31", 0).toISOString(), "2026-12-31T00:00:00.000Z");
+});
+
+ok("entrada inválida devolve null, e não um Sol em 1970", () => {
+  for (const [d, h] of [["2026-02-31", 12], ["21/09/2026", 12], ["", 0], ["2026-09-21", NaN]]) {
+    assert.equal(instanteDaLinhaDoTempo(d, h), null, `${d} ${h}`);
+  }
+});
+
+ok("às 21 h UTC o Sol está a pino a 135° oeste — o poente de Brasília", () => {
+  const { lng } = pontoSubsolar(instanteDaLinhaDoTempo("2026-09-21", 21));
+  assert.ok(Math.abs(lng + 135) < 1e-9, "lng " + lng);
+});
+
+ok("o globo recebe a hora da linha do tempo, e não fica na hora em que abriu", () => {
+  // O defeito: setTime existia nos dois motores e ninguém o chamava. A noite
+  // ficava parada na hora do carregamento enquanto a previsão andava.
+  const vp = readFileSync(new URL("../src/components/globe/GlobeViewport.tsx", import.meta.url), "utf8");
+  assert.match(vp, /instanteDaLinhaDoTempo\(day,\s*hour\)/, "o instante não sai mais da linha do tempo");
+  assert.match(vp, /engRef\.current\?\.setTime\(t\)/, "ninguém chama setTime no motor");
+  assert.match(vp, /\[day,\s*hour,\s*geracao\]/, "o efeito não reage à troca de hora ou de motor");
 });
 
 console.log(mal ? `\n  ${mal} FALHA(S)\n` : `\n  ${n} verificacoes\n`);

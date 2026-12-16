@@ -8,7 +8,9 @@ import { registrarCapturavel } from "../../captura";
 import { useGlobeStore } from "../../store/globeStore";
 import { usePerfStore } from "../../store/perfStore";
 import { useTimelineStore } from "../../store/timelineStore";
+import { instanteDaLinhaDoTempo } from "../../globo/sol";
 import { useLayerStore } from "../../store/layerStore";
+import { useReferenciaStore } from "../../store/referenciaStore";
 import { useProbeStore, type Probe } from "../../store/probeStore";
 import { useChatStore } from "../../store/chatStore";
 import { GlobeEngine } from "../../globe";
@@ -23,6 +25,8 @@ import { Ancora } from "./Ancora.tsx";
 import { amostrarVento } from "../../legenda/amostra.ts";
 import { escalaAtiva } from "../../legenda/ativa.ts";
 import { amostrar, type CampoEscalar } from "../../malha/campo.ts";
+import { useBlocoStore } from "../../store/blocoStore";
+import { inscreverSuperficie, suspenderSuperficie } from "../../render/quadro.ts";
 
 export interface GlobeViewportRef {
   flyTo: (lat: number, lng: number) => void;
@@ -65,11 +69,12 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
   const { day, hour, playing } = useTimelineStore();
   const {
     kind, layer, opacity, fields,
-    wind, isobarsOn, quakesOn, firesOn, openaqOn, wbgtOn,
-    hospitalsOn, hycomOn, relevoOn, estacoesOn,
+    wind, isobarsOn, quakesOn, ciclonesOn, firesOn, openaqOn, wbgtOn,
+    hospitalsOn, hycomOn, relevoOn, estacoesOn, areasOn,
     setWindInfo, setIsoInfo, setFireInfo, setOpenaqInfo,
     setHospitalInfo, setHycomInfo, setGeoInfo, setEstacoesInfo,
   } = useLayerStore();
+  const referencias = useReferenciaStore((r) => r.estado);
 
   const malha = useMalhaStore();
   const foco = useUIStore((u) => u.foco);
@@ -109,6 +114,9 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
     const eng: MotorGeo = modo === "mapa" ? new MapEngine() : new GlobeEngine();
     eng.mount(caixa);
     engRef.current = eng;
+    // Ponto de inspeção do motor, só leitura, para medir o mapa de base sem
+    // adivinhar (tools/globo-captura.mjs e sondas). Não muda nada na tela.
+    (window as unknown as { obsMotor?: MotorGeo }).obsMotor = eng;
     setMotor(eng);
 
     // Falhas internas do globo (contornos que não baixaram, por exemplo) vão
@@ -146,11 +154,13 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
     // O registro é o que os liga sem arrastar o motor por toda a árvore — e,
     // mais importante, garante que quem captura é o motor MONTADO AGORA, e não
     // o primeiro canvas que o documento tiver. Ver src/captura.ts.
+    const baixaDaSuperficie = inscreverSuperficie(modo === 'mapa' ? 'mapa' : 'globo');
     const desregistrar = registrarCapturavel(eng);
 
     setGeracao((g) => g + 1);
     return () => {
       desregistrar();
+      baixaDaSuperficie();
       eng.dispose();
       engRef.current = null;
       // Container limpo entre motores. Cada um cria a sua própria tela, e o
@@ -365,6 +375,18 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
     return () => { alive = false; };
   }, [isobarsOn, day, hour, setIsoInfo, geracao]);
 
+  // Ciclones tropicais ativos (NHC/NOAA). São poucos eventos e mudam de 3 em
+  // 3 horas: uma busca por abertura e por troca de dia basta.
+  useEffect(() => {
+    const eng = engRef.current;
+    if (!eng?.setCiclones) return;
+    if (!ciclonesOn) { eng.setCiclones([]); return; }
+    fetch("/api/ciclones")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => eng.setCiclones?.(j?.ok ? j.ciclones : []))
+      .catch(() => eng.setCiclones?.([]));
+  }, [ciclonesOn, day, geracao]);
+
   // Sismos
   useEffect(() => {
     const eng = engRef.current;
@@ -383,7 +405,15 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
     if (!firesOn) { eng.setFires([]); setFireInfo(null); return; }
     setFireInfo("Baixando focos FIRMS...");
     fetch(`/api/fires?date=${day}&days=1`)
-      .then((r) => (r.ok ? r.json() : Promise.reject(`HTTP ${r.status}`)))
+      // O CORPO DO ERRO VALE MAIS QUE O CÓDIGO. A rota responde 503 com
+      // "FIRMS_MAP_KEY ausente. Gere a chave gratuita em ..." -- e a tela
+      // mostrava só "erro: HTTP 503", que manda o usuário adivinhar. Achado
+      // pela varredura de casos-limite em 23/09/2026.
+      .then(async (r) => {
+        if (r.ok) return r.json();
+        const corpo = await r.json().catch(() => null);
+        throw new Error(corpo?.error ?? `HTTP ${r.status}`);
+      })
       // A rota devolve um OBJETO { fires, total, returned, dataset }, não um
       // array. Tratado como array, `setFires` recebia o envelope inteiro (e
       // desenhava zero focos) e o `.reduce` estourava — era o
@@ -398,7 +428,10 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
           `${(sumFrp / 1000).toFixed(1)} GW radiativos`
         );
       })
-      .catch((err) => { eng.setFires([]); setFireInfo(`erro: ${String(err)}`); });
+      .catch((err) => {
+        eng.setFires([]);
+        setFireInfo(err instanceof Error ? err.message : `erro: ${String(err)}`);
+      });
   }, [firesOn, day, setFireInfo, geracao]);
 
   // Qualidade do Ar (OpenAQ POIs)
@@ -573,8 +606,41 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
 
   useEffect(() => { engRef.current?.setDayNight(dayNight); }, [dayNight, geracao]);
 
+  // O TERMINADOR SEGUE A LINHA DO TEMPO. Sem isto a noite ficava parada na
+  // hora em que a página abriu enquanto o resto da previsão andava. Ver
+  // `instanteDaLinhaDoTempo` em globo/sol.ts.
+  useEffect(() => {
+    const t = instanteDaLinhaDoTempo(day, hour);
+    if (t) engRef.current?.setTime(t);
+  }, [day, hour, geracao]);
+
   // Cede a GPU enquanto o modelo de linguagem baixa ou gera. Ver setPausado.
-  useEffect(() => { engRef.current?.setPausado(gpuOcupada); }, [gpuOcupada, geracao]);
+  //
+  // E TAMBÉM ENQUANTO O BLOCO 3D ESTÁ ABERTO. (E6.2)
+  //
+  // O painel cobre a vista inteira, e a superfície de trás continuava
+  // desenhando sessenta quadros por segundo de uma imagem que ninguém vê --
+  // disputando a mesma placa com o relevo que está na frente. O laço do
+  // globe.gl não é nosso (D1), então a chave é a mesma que já existia para
+  // ceder ao modelo: `pauseAnimation`.
+  //
+  // A superfície NÃO é descartada: voltar do bloco não recarrega textura,
+  // fronteira nem vento.
+  // E A PREMISSA PASSOU A SER VERIFICADA. (26/09/2026)
+  //
+  // "O painel cobre a vista inteira" era falso: medido, 28% da área numa
+  // janela de 1440x900. O resto do mapa continuava na tela e parava de
+  // responder -- `quadros: 0` -- até o recorte ser fechado. Ceder a placa
+  // continua certo quando a janela de fato tapa tudo, e só aí.
+  // Ver src/render/cobertura.ts.
+  const blocoAberto = useBlocoStore(s => s.aberto);
+  const blocoTapa = useBlocoStore(s => s.tapaAVista);
+  useEffect(() => {
+    const ceder = blocoAberto && blocoTapa;
+    engRef.current?.setPausado(gpuOcupada || ceder);
+    suspenderSuperficie(modo === 'mapa' ? 'mapa' : 'globo', ceder,
+      ceder ? 'o painel do bloco 3D tapa a vista inteira' : '');
+  }, [gpuOcupada, blocoAberto, blocoTapa, modo, geracao]);
 
   // -------------------------------------------------------------------------
   // MALHA 3D — a camada de análise
@@ -619,7 +685,9 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
 
   useEffect(() => {
     const eng = engRef.current;
-    if (!temMalha(eng)) return;
+    // O MAPA PLANO TAMBÉM RECEBE: lá os extremos viram marcador, porque não há
+    // malha levantada onde espetar um pino (paridade de 23/09/2026).
+    if (!eng?.setExtremos) return;
     eng.setExtremos(malha.ativa && malha.mostrarExtremos ? malha.criticos : []);
   }, [malha.ativa, malha.mostrarExtremos, malha.criticos, geracao]);
 
@@ -648,6 +716,11 @@ export const GlobeViewport = forwardRef<GlobeViewportRef, {}>((_, ref) => {
     const eng = engRef.current;
     if (temRelevo(eng)) eng.setRelevo(relevoOn);
   }, [relevoOn, geracao]);
+  // AREA: os dois motores tem, e pelo mesmo tile. Ver src/areasGlobo.ts.
+  useEffect(() => { engRef.current?.setAreas(areasOn); }, [areasOn, geracao]);
+  // REFERÊNCIAS (costa, países, estados, cidades, vias, classes de área): a
+  // mesma tabela nos dois motores, ver src/referencias.ts.
+  useEffect(() => { engRef.current?.setReferencias(referencias); }, [referencias, geracao]);
   // A densidade é aplicada tanto na mudança quanto na montagem: o valor vem do
   // localStorage, então precisa alcançar o motor na primeira renderização.
   useEffect(() => { engRef.current?.setWindDensity(windDensity); }, [windDensity, wind, geracao]);

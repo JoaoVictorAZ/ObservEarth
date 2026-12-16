@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { empacotar, desempacotar, alinhar4, CABECALHO } from "../server/windBin.js";
 import { lerGradeBinaria, ehBinario } from "../src/windBin.ts";
+import { campoParaBuffer, fatorDeAmostragem } from "../src/windGPU.ts";
 
 let n = 0, mal = 0;
 const ok = (nome, fn) => {
@@ -164,6 +165,68 @@ ok("o binario e MUITO menor que o JSON equivalente", () => {
   const bin = empacotar(g);
   const razao = bin.byteLength / json.length;
   assert.ok(razao < 0.35, `binario e ${(razao * 100).toFixed(0)}% do JSON, esperado abaixo de 35%`);
+});
+
+
+// O CAMINHO RAPIDO DO CAMPO DE VENTO E IDENTICO AO BICUBICO. (15/10/2026)
+//
+// Com a grade nativa do GFS (1440 colunas) o fator de amostragem da 1, e a
+// bicubica vira a identidade: fx = x inteiro, e cr(p0,p1,p2,p3,0) = p1. O
+// laco antigo fazia 33 milhoes de chamadas para copiar um numero -- `at` com
+// 110 ms no perfil de abertura.
+//
+// "Da no mesmo" nao e argumento: aqui os dois caminhos rodam sobre o MESMO
+// campo e os buffers tem que sair byte a byte iguais.
+
+/** Campo sintetico com estrutura (nao ruido): senoide, que a bicubica trataria. */
+const campoFalso = (nx, ny, comValid) => {
+  const n = nx * ny;
+  const u = new Float32Array(n), v = new Float32Array(n);
+  const valid = comValid ? new Uint8Array(n) : undefined;
+  for (let y = 0; y < ny; y++) {
+    for (let x = 0; x < nx; x++) {
+      const i = y * nx + x;
+      u[i] = 18 * Math.sin((x / nx) * 6.283) * Math.cos((y / ny) * 3.14);
+      v[i] = -12 * Math.cos((x / nx) * 12.566) + 0.5 * y;
+      if (valid) valid[i] = (x + y) % 7 === 0 ? 0 : 1;
+    }
+  }
+  return { nx, ny, u, v, valid };
+};
+
+ok("com S = 1 o caminho rapido e o bicubico dao o MESMO buffer", () => {
+  assert.equal(fatorDeAmostragem(1440), 1, "a grade do GFS deveria dar S = 1");
+  for (const comValid of [false, true]) {
+    const f = campoFalso(1440, 60, comValid);
+    const rapido = campoParaBuffer(f);
+    const bicubico = campoParaBuffer(f, { forcarBicubico: true });
+    assert.equal(rapido.ox, bicubico.ox);
+    assert.equal(rapido.oy, bicubico.oy);
+    assert.equal(rapido.pico.toFixed(6), bicubico.pico.toFixed(6), "o pico divergiu");
+    assert.deepEqual(rapido.buf, bicubico.buf,
+      `buffers diferentes com valid=${comValid}`);
+  }
+});
+
+ok("numa grade grossa o caminho bicubico CONTINUA sendo usado", () => {
+  // A fonte de recuo Open-Meteo e 120x60: ali S = 8 e a interpolacao e o que
+  // impede a grade de aparecer como degrau. O atalho nao pode engolir isso.
+  assert.equal(fatorDeAmostragem(120), 8);
+  const f = campoFalso(120, 60, false);
+  const r = campoParaBuffer(f);
+  assert.equal(r.ox, 960, "a textura deveria ser 8x mais fina que a grade");
+  assert.equal(r.oy, 480);
+});
+
+ok("o teto fisico corta a ENTRADA, e nao a cor", () => {
+  // 120 m/s: acima disso e GRIB quebrado, nao ciclone.
+  const n = 1440 * 4;
+  const u = new Float32Array(n).fill(999), v = new Float32Array(n).fill(0);
+  const r = campoParaBuffer({ nx: 1440, ny: 4, u, v });
+  assert.ok(r.pico > 900, "o pico tem que ver o valor BRUTO, antes do corte");
+  // meio-float de 120 volta exatamente 120
+  const prim = r.buf[0];
+  assert.ok(prim > 0, "o corte zerou o valor em vez de limita-lo");
 });
 
 console.log(mal ? `\n  ${mal} FALHA(S)\n` : `\n  ${n} verificacoes\n`);

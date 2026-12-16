@@ -48,6 +48,7 @@ export const CAMADAS = {
   estacoes: "estacoesOn",
   correntes: "hycomOn",
   relevo: "relevoOn",
+  areas: "areasOn",
 } as const;
 
 export type NomeCamada = keyof typeof CAMADAS;
@@ -79,7 +80,7 @@ export const PADRAO: Vista = {
   modo: "globo",
   camada: null,
   opacidade: 0.78,
-  ligadas: ["vento", "sismos", "ar"],
+  ligadas: ["vento", "sismos", "ar", "areas"],
   sonda: null,
 };
 

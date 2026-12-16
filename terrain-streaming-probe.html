@@ -1,0 +1,13 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ObservEarth — terreno por tiles E4</title>
+<style>body{font:15px system-ui;background:#101820;color:#e8f2ff;margin:24px}button,select,a{margin:4px;padding:8px}button{cursor:pointer}a{color:#9bd8ff}#scene{width:min(960px,100%);height:520px;border:1px solid #345}pre{white-space:pre-wrap;max-height:340px;overflow:auto}#status{min-height:24px}label{display:inline-block;margin:6px}details{margin:12px 0}</style>
+<h1>Terreno · etapa 4</h1><p>O terreno ganha detalhe por partes conforme a câmera se aproxima. Um nível permanece visível enquanto o próximo carrega.</p>
+<label>Região <select id="region"><option value="0">Planície — Amazônia</option><option value="1" selected>Montanha — Himalaia</option><option value="2">Costa — Rio de Janeiro</option><option value="3">Oceano — Pacífico</option><option value="4">Antimeridiano</option><option value="5">Limite Mercator</option></select></label>
+<label>Fonte <select id="source"><option value="terrarium">Terrarium real</option><option value="synthetic">Sintética</option></select></label>
+<label>Condição <select id="fault"><option value="normal">Normal</option><option value="delay">Atraso nos tiles</option><option value="error">Falha em filhos</option><option value="absent">Filhos sem dados</option></select></label>
+<button id="show">Mostrar região</button><button id="run">Executar verificação E4</button><button id="export">Exportar relatório JSON</button>
+<p><button id="home">Enquadrar</button><button id="near">Aproximar</button><button id="far">Afastar</button><button id="pan">Deslocar</button><label><input id="lod" type="checkbox"> Cores por nível</label><label><input id="bounds" type="checkbox"> Bounds conservadores</label></p>
+<p><a href="/?terrainPath=tiled">Testar na aplicação</a><a href="/?terrainPath=worker">Bloco completo (worker)</a><a href="/terrain-streaming-probe.html?terrainPath=tiled&terrainDiagnostics=1&terrainBudget=low">Perfil de baixa memória</a></p>
+<p>Prévia E4: relevo em metros, exagero 8×. Água, paredes, costuras entre níveis e controles científicos completos serão integrados em etapas seguintes. Cores por nível substituem temporariamente as cores de altitude.</p>
+<p id="status">Preparando terreno…</p><div id="scene"></div><pre id="live"></pre><details><summary>Decisões de seleção (SSE, estado e motivo)</summary><pre id="decisions"></pre></details><pre id="result">Relatório ainda não gerado.</pre>
+<script type="module" src="/src/diagnostics/terrainStreamingProbe.ts"></script></html>

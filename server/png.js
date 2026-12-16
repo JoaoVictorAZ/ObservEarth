@@ -146,10 +146,12 @@ export function decodePNG(buf) {
     off += 12 + len;
   }
 
-  if (depth !== 8 || color !== 6) throw new Error(`só RGBA 8 bits (veio ${depth}/${color})`);
+  // RGBA (6) e RGB (2). O RGB entrou para os tiles de elevação terrarium da
+  // Mapzen, que vêm sem alfa -- ver server/relevoTiles.js.
+  if (depth !== 8 || (color !== 6 && color !== 2)) throw new Error(`só RGBA ou RGB 8 bits (veio ${depth}/${color})`);
 
   const raw = zlib.inflateSync(Buffer.concat(idat));
-  const bpp = 4, stride = w * bpp;
+  const bpp = color === 6 ? 4 : 3, stride = w * bpp;
   const out = Buffer.alloc(stride * h);
 
   // desfaz os filtros por linha
@@ -180,5 +182,14 @@ export function decodePNG(buf) {
     }
   }
 
+  // A saída é SEMPRE RGBA, venha o PNG com alfa ou não: quem chama não precisa
+  // saber do tipo de cor do arquivo.
+  if (bpp === 3) {
+    const rgba = Buffer.alloc(w * h * 4);
+    for (let i = 0, j = 0; i < w * h; i++, j += 3) {
+      rgba[i * 4] = out[j]; rgba[i * 4 + 1] = out[j + 1]; rgba[i * 4 + 2] = out[j + 2]; rgba[i * 4 + 3] = 255;
+    }
+    return { width: w, height: h, rgba, text };
+  }
   return { width: w, height: h, rgba: out, text };
 }

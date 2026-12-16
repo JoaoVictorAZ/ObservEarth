@@ -27,7 +27,7 @@
 import assert from "node:assert/strict";
 import {
   metricaDa, kmDeMetros, malhaDoTerreno, saiaDoBloco,
-  faixaDoCampo, estratoPara, profundidadeKm,
+  faixaDoCampo, estratoPara, profundidadeM,
 } from "../src/bloco/geometria.ts";
 import { caixaEmVolta, tamanhoKm } from "../src/bloco/relevo.ts";
 
@@ -59,7 +59,7 @@ ok("um bloco de 60 km mede 60 km na cena", () => {
 
 ok("o centro da caixa é a origem da cena", () => {
   const c = terreno(5, 5, () => 0);
-  const b = malhaDoTerreno(c, CX, 10, 0);
+  const b = malhaDoTerreno(c, CX, 0);
   const k = 2 * 5 + 2;                       // vértice central de uma grade 5x5
   perto(b.posicao[k * 3], 0, 1e-4, "x do centro");
   perto(b.posicao[k * 3 + 2], 0, 1e-4, "z do centro");
@@ -67,16 +67,29 @@ ok("o centro da caixa é a origem da cena", () => {
 
 console.log("\nsuperfície do terreno");
 
-ok("a altura é altitude vezes exagero, e o exagero entra UMA vez", () => {
+// E5.2 INVERTEU ESTE TESTE, e a inversão é o ponto.
+//
+// Antes a malha era construída COM o exagero, e o teste conferia que ele
+// entrava uma vez só. Agora a malha é construída SEM exagero nenhum, e é o
+// vértice do shader que multiplica — `EXAGERO_GLSL` em bloco/cena.ts.
+//
+// A geometria ser independente do exagero é o que permite arrastar o controle
+// sem refazer buffer, sem acordar worker e sem novo upload. Se alguém voltar a
+// embutir o exagero aqui, este teste reclama.
+ok("a malha NÃO carrega exagero: y é sempre altitude em km", () => {
   const c = terreno(4, 4, () => 800);
-  for (const ex of [1, 5, 14, 40]) {
-    const b = malhaDoTerreno(c, CX, ex, 0);
-    // 800 m = 0,8 km; com exagero 14 são 11,2 unidades de cena.
-    perto(b.posicao[1], (800 / 1000) * ex, 1e-5, `exagero ${ex}`);
-  }
-  // E a conversão isolada concorda com a malha — se as duas divergissem, a
-  // parede deixaria de bater com o terreno.
+  const b = malhaDoTerreno(c, CX, 0);
+  perto(b.posicao[1], 0.8, 1e-5, "800 m viram 0,8 km de cena");
+  perto(b.altitude[0], 800, 1e-9, "o atributo alt continua em metros");
+});
+
+ok("kmDeMetros continua sendo a regra que o shader espelha", () => {
+  // O vértice faz `y * uExagero` sobre uma malha em km. Esta função é a mesma
+  // conta feita em JS, e ela é usada por tudo que NÃO está no shader — a régua,
+  // a agulha e a faixa do campo. Se as duas divergirem, os acessórios deixam de
+  // bater com o terreno.
   perto(kmDeMetros(800, 14), 11.2, 1e-9, "kmDeMetros");
+  perto(kmDeMetros(800, 1) * 14, 11.2, 1e-9, "malha em km vezes exagero");
 });
 
 ok("O EIXO Z APONTA PARA O SUL", () => {
@@ -84,7 +97,7 @@ ok("O EIXO Z APONTA PARA O SUL", () => {
   // conhecer o terreno de cor. A vista padrão é de sudeste: com o sinal certo,
   // o norte fica ao fundo, como em todo mapa.
   const c = terreno(3, 3, () => 0);
-  const b = malhaDoTerreno(c, CX, 10, 0);
+  const b = malhaDoTerreno(c, CX, 0);
   const zNorte = b.posicao[0 * 3 + 2];              // linha 0 = borda norte
   const zSul = b.posicao[(2 * 3 + 0) * 3 + 2];      // linha 2 = borda sul
   assert.ok(zNorte < 0, `a borda norte devia ter z negativo, veio ${zNorte}`);
@@ -93,23 +106,23 @@ ok("O EIXO Z APONTA PARA O SUL", () => {
 
 ok("o eixo X aponta para o LESTE", () => {
   const c = terreno(3, 3, () => 0);
-  const b = malhaDoTerreno(c, CX, 10, 0);
+  const b = malhaDoTerreno(c, CX, 0);
   assert.ok(b.posicao[0] < 0, "a coluna 0 é o oeste e devia ter x negativo");
   assert.ok(b.posicao[2 * 3] > 0, "a última coluna é o leste");
 });
 
 ok("batimetria desce abaixo de zero — o bloco costeiro mostra o fundo do mar", () => {
   const c = terreno(4, 4, (i) => (i < 2 ? -1200 : 300));
-  const b = malhaDoTerreno(c, CX, 10, -1200);
-  perto(b.posicao[1], -12, 1e-5, "fundo do mar a −1.200 m com exagero 10");
-  perto(b.posicao[2 * 3 + 1], 3, 1e-5, "terra a +300 m");
+  const b = malhaDoTerreno(c, CX, -1200);
+  perto(b.posicao[1], -1.2, 1e-5, "fundo do mar a −1.200 m");
+  perto(b.posicao[2 * 3 + 1], 0.3, 1e-5, "terra a +300 m");
 });
 
 ok("BURACO CONTINUA BURACO: nenhum triângulo toca célula sem cobertura", () => {
   const nx = 5, ny = 5;
   const semDado = 2 * nx + 2;                       // a célula central
   const c = terreno(nx, ny, () => 500, [semDado]);
-  const b = malhaDoTerreno(c, CX, 10, 0);
+  const b = malhaDoTerreno(c, CX, 0);
 
   for (let t = 0; t < b.indice.length; t++) {
     assert.notEqual(b.indice[t], semDado,
@@ -124,7 +137,7 @@ ok("BURACO CONTINUA BURACO: nenhum triângulo toca célula sem cobertura", () =>
 });
 
 ok("grade completa gera todos os triângulos", () => {
-  const b = malhaDoTerreno(terreno(6, 4, () => 100), CX, 10, 0);
+  const b = malhaDoTerreno(terreno(6, 4, () => 100), CX, 0);
   assert.equal(b.vertices, 24);
   assert.equal(b.triangulos, (6 - 1) * (4 - 1) * 2);
 });
@@ -133,13 +146,12 @@ console.log("\nsaia e piso");
 
 ok("o piso fica ABAIXO do ponto mais baixo do terreno", () => {
   const c = terreno(4, 4, () => 200);
-  const b = malhaDoTerreno(c, CX, 12, 200);
-  const { largura } = tamanhoKm(CX);
-  const s = saiaDoBloco(b, 4, 4, 200, 12, largura);
+  const b = malhaDoTerreno(c, CX, 200);
+  const s = saiaDoBloco(b, 4, 4, 200, 900);
 
-  const topoMaisBaixo = kmDeMetros(200, 12);
+  const topoMaisBaixo = kmDeMetros(200, 1);
   assert.ok(s.pisoY < topoMaisBaixo, "o piso ficou acima do terreno");
-  perto(topoMaisBaixo - s.pisoY, profundidadeKm(largura), 1e-6, "profundidade");
+  perto(topoMaisBaixo - s.pisoY, profundidadeM(700) / 1000, 1e-6, "profundidade");
 });
 
 ok("A ALTITUDE DO PISO É A INVERSA EXATA DA CONVERSÃO", () => {
@@ -147,45 +159,44 @@ ok("A ALTITUDE DO PISO É A INVERSA EXATA DA CONVERSÃO", () => {
   // sairiam espaçados errado — e o bloco perderia a única escala vertical que
   // ele oferece.
   const c = terreno(4, 4, () => 1000);
-  const b = malhaDoTerreno(c, CX, 20, 1000);
-  const { largura } = tamanhoKm(CX);
-  const s = saiaDoBloco(b, 4, 4, 1000, 20, largura);
-  perto(kmDeMetros(s.pisoM, 20), s.pisoY, 1e-6,
+  const b = malhaDoTerreno(c, CX, 1000);
+  const s = saiaDoBloco(b, 4, 4, 1000, 1800);
+  perto(kmDeMetros(s.pisoM, 1), s.pisoY, 1e-6,
     "a altitude do piso não corresponde à altura dele");
 });
 
 ok("a saia cobre o perímetro inteiro, e o piso fecha por baixo", () => {
   const nx = 6, ny = 5;
-  const b = malhaDoTerreno(terreno(nx, ny, () => 0), CX, 10, 0);
-  const { largura } = tamanhoKm(CX);
-  const s = saiaDoBloco(b, nx, ny, 0, 10, largura);
+  const b = malhaDoTerreno(terreno(nx, ny, () => 0), CX, 0);
+  const s = saiaDoBloco(b, nx, ny, 0, 0);
   // 2 triângulos por segmento de borda; (nx−1) segmentos ao norte e ao sul,
   // (ny−1) a leste e a oeste; mais 2 do piso.
   const esperado = 2 * (2 * (nx - 1) + 2 * (ny - 1)) + 2;
   assert.equal(s.triangulos, esperado, `${s.triangulos} triângulos na saia`);
 });
 
-ok("o exagero NÃO é aplicado duas vezes na parede", () => {
-  // O defeito real de uma versão intermediária: o vértice do topo recebia o
-  // exagero na malha e o piso o recebia de novo aqui. O sintoma é uma parede
-  // que não encosta no terreno que ela sustenta.
+ok("a parede encosta no terreno que ela sustenta", () => {
+  // O defeito real de uma versão intermediária: o topo da parede e o vértice
+  // do terreno ficavam em alturas diferentes, e a parede não encostava no que
+  // sustentava. Com a geometria sem exagero a conta é a mesma dos dois lados,
+  // e o shader multiplica ambos pelo mesmo uniform.
   const c = terreno(3, 3, () => 600);
-  const ex = 25;
-  const b = malhaDoTerreno(c, CX, ex, 600);
-  const { largura } = tamanhoKm(CX);
-  const s = saiaDoBloco(b, 3, 3, 600, ex, largura);
-
-  // O primeiro vértice de cada parede é um vértice do TOPO, e tem que estar
-  // exatamente na altura do terreno.
-  perto(s.posicao[1], kmDeMetros(600, ex), 1e-5, "topo da parede");
+  const b = malhaDoTerreno(c, CX, 600);
+  const s = saiaDoBloco(b, 3, 3, 600, 600);
+  perto(s.posicao[1], kmDeMetros(600, 1), 1e-5, "topo da parede");
+  perto(s.posicao[1], b.posicao[1], 1e-9, "parede e terreno na mesma altura");
 });
 
-ok("a profundidade acompanha a LARGURA, e não o relevo", () => {
-  // Um bloco de planície teria parede de dois pixels se a profundidade
-  // dependesse da amplitude do terreno — e a parede é a escala.
-  perto(profundidadeKm(60), 6, 1e-9, "bloco de 60 km");
-  perto(profundidadeKm(500), 50, 1e-9, "bloco de 500 km");
-  assert.ok(profundidadeKm(5) >= 1.5, "bloco minúsculo ainda precisa de parede visível");
+ok("a profundidade acompanha a AMPLITUDE, em metros de altitude", () => {
+  // E5.2 trocou km de cena por metros de altitude: é o que torna a geometria
+  // inteira independente do exagero. A parede passou a ser funda onde o bloco
+  // é fundo, e o piso de 150 m preserva o motivo da regra antiga — num bloco
+  // de planície ela ainda tem o que mostrar.
+  perto(profundidadeM(2000), 700, 1e-9, "amplitude de 2.000 m");
+  perto(profundidadeM(6000), 2100, 1e-9, "amplitude de 6.000 m");
+  assert.equal(profundidadeM(50), 150, "planície ainda precisa de parede visível");
+  assert.equal(profundidadeM(0), 150, "amplitude nula cai no piso");
+  assert.equal(profundidadeM(NaN), 150, "amplitude indefinida cai no piso");
 });
 
 console.log("\nfaixa do campo e estratos");

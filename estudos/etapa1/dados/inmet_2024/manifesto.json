@@ -1,0 +1,31 @@
+{
+  "fonte": "INMET",
+  "pagina": "https://portal.inmet.gov.br/dadoshistoricos",
+  "url_arquivo": "https://portal.inmet.gov.br/uploads/dadoshistoricos/2024.zip",
+  "ano": 2024,
+  "extraido_em_utc": "2026-12-16T02:43:36.930052+00:00",
+  "origem_local": "data\\bronze\\2024.zip",
+  "arquivos": [
+    {
+      "estacao": "A001",
+      "membro_zip": "INMET_CO_DF_A001_BRASILIA_01-01-2024_A_31-12-2024.CSV",
+      "arquivo": "INMET_CO_DF_A001_BRASILIA_01-01-2024_A_31-12-2024.CSV",
+      "bytes": 811646,
+      "sha256": "4752b7919c0d2426af51f5027d96bb425999c26c6971e768886234babc493a6e"
+    },
+    {
+      "estacao": "A101",
+      "membro_zip": "INMET_N_AM_A101_MANAUS_01-01-2024_A_31-12-2024.CSV",
+      "arquivo": "INMET_N_AM_A101_MANAUS_01-01-2024_A_31-12-2024.CSV",
+      "bytes": 839566,
+      "sha256": "d6aff4f94d508010b76c4d19b30c388c793aef92d608b5737d6c2d6fab1b62fc"
+    },
+    {
+      "estacao": "A807",
+      "membro_zip": "INMET_S_PR_A807_CURITIBA_01-01-2024_A_31-12-2024.CSV",
+      "arquivo": "INMET_S_PR_A807_CURITIBA_01-01-2024_A_31-12-2024.CSV",
+      "bytes": 804153,
+      "sha256": "de8bf0116436fa50e75777a8f571f9ccf2d20c7b5391b6859b4495f7769ba8aa"
+    }
+  ]
+}

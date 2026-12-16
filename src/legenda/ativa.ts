@@ -160,7 +160,11 @@ export function escalaAtiva(e: Entrada): Escala | null {
       // volta e converter em número inventaria precisão a partir de uma rampa
       // comprimida em 8 bits.
       amostravel: false,
-      procedencia: c.group ?? null,
+      // A RESOLUÇÃO É DITA. Desde 15/10/2026 o campo vai em tiles que
+      // acompanham o zoom (server/campoTiles.js), e de perto ele parece ter
+      // detalhe -- é a interpolação desenhando entre pontos a 28 km. Sem esta
+      // linha, a borda lisa de uma faixa de chuva leria como medida fina.
+      procedencia: [c.group, "0,25° (~28 km), interpolado"].filter(Boolean).join(" · "),
       fonteId: "campo:" + c.id,
     };
   }

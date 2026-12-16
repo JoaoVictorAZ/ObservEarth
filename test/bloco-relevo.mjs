@@ -23,9 +23,9 @@
 import assert from "node:assert/strict";
 import {
   pixelNoTile, nivelDoBloco, alturaEm, caixaEmVolta, tamanhoKm,
-  latDaLinhaDoBloco, lngDaColunaDoBloco,
+  latDaLinhaDoBloco, lngDaColunaDoBloco, temCoberturaDeRelevo,
 } from "../src/bloco/relevo.ts";
-import { mercY, alturaTerrarium, TILE_PX } from "../src/tiles.ts";
+import { mercY, alturaTerrarium, TILE_PX, LAT_MERC } from "../src/tiles.ts";
 
 let n = 0;
 const ok = (nome, fn) => { fn(); n++; console.log(`  ok  ${nome}`); };
@@ -206,10 +206,43 @@ ok("a grade do bloco é registrada em PONTO: as bordas são exatas", () => {
   perto(latDaLinhaDoBloco(2, 5, cx), 0, 1e-12, "meio");
 });
 
-ok("a caixa não estoura os polos", () => {
+ok("a caixa não estoura o limite do Mercator", () => {
+  // O LIMITE É 85,0511287798066°, E NÃO 85.
+  //
+  // Este teste exigia `<= 85` desde antes de a função conhecer `LAT_MERC`. O
+  // 85 redondo não é um limite: é um número que alguém escreveu. O limite de
+  // verdade é onde o y do Mercator vai ao infinito, e recortar antes dele joga
+  // fora meio grau de cobertura que existe.
   const cx = caixaEmVolta(84, 0, 900);
-  assert.ok(cx.latNorte <= 85, `norte em ${cx.latNorte}`);
-  assert.ok(cx.latSul >= -85, `sul em ${cx.latSul}`);
+  assert.ok(cx.latNorte <= LAT_MERC + 1e-9, `norte em ${cx.latNorte}`);
+  assert.ok(cx.latSul >= -LAT_MERC - 1e-9, `sul em ${cx.latSul}`);
+});
+
+ok("a caixa nunca sai invertida, mesmo além do limite", () => {
+  // O CLAMPE ANTIGO PODIA PÔR O SUL AO NORTE DO NORTE, em silêncio: a 88,8°S
+  // com 500 km, `max(-85, -91)` dava −85 e `min(85, -86,5)` dava −86,5. A
+  // caixa passava a descrever uma região impossível e `tamanhoKm` devolvia
+  // dimensões erradas sem ninguém reclamar.
+  for (const lat of [0, 60, 84, 85, 86, 89, -89]) {
+    for (const lado of [30, 500, 2000]) {
+      const cx = caixaEmVolta(lat, -43, lado);
+      assert.ok(cx.latSul < cx.latNorte,
+                `invertida em ${lat}°/${lado} km: sul ${cx.latSul}, norte ${cx.latNorte}`);
+      assert.ok(cx.lngOeste < cx.lngLeste, `longitude invertida em ${lat}°/${lado} km`);
+    }
+  }
+});
+
+ok("temCoberturaDeRelevo separa limite permanente de falha de rede", () => {
+  // Além de ±85,0511° não há tile e não vai haver: o Mercator não alcança o
+  // polo. Isso é diferente de "o tile não respondeu", e a tela precisa dizer
+  // qual das duas é.
+  assert.equal(temCoberturaDeRelevo(0), true);
+  assert.equal(temCoberturaDeRelevo(85), true);
+  assert.equal(temCoberturaDeRelevo(-85), true);
+  assert.equal(temCoberturaDeRelevo(86), false);
+  assert.equal(temCoberturaDeRelevo(-88.8), false);
+  assert.equal(temCoberturaDeRelevo(NaN), false);
 });
 
 console.log(`\n  ${n} verificações do terreno do bloco\n`);

@@ -3,31 +3,82 @@
 // Motor visual 3D do globo (Three.js / globe.gl integration).
 // -----------------------------------------------------------------------------
 
+import { alvoDaRoda, deltaEmPixels, passoDoZoom, puxarParaOCursor } from "./globo/zoomSuave";
+import { TEXTURAS_DA_TERRA } from "./texturasDaTerra";
+import { CASCA, elevacaoDaBase, elevacaoDeLinha, fatorDeCasca, alturaDoRotulo } from "./globo/cascas";
+import { ouvinteCom } from "./ouvintes";
+import { FONTE_CAMPO, lerUrlDeCampo, chaveDoCampo, urlDoTileDeCampo } from "./campoTiles";
+import {
+  REFERENCIAS_PADRAO, fronteirasOcultas, viasOcultas, areasOcultas, rotuloOculto,
+  type EstadoDeReferencias,
+} from "./referencias";
+import { urlDasEstradas, PESO_ESTRADAS, FONTE_ESTRADAS, NIVEL_MIN_ESTRADAS } from "./estradas";
 import Globe from "globe.gl";
+import { telaDaSuperficie, contarEmprestimo } from "./render/contextos.ts";
 import * as THREE from "three";
 import { WindGPU } from "./windGPU";
+import { type Janela } from "./projecao.ts";
+import { fatorDeResolucao } from "./globo/vento.ts";
 import { PerfMonitor, TIERS, type QualityTier, type FrameStats } from "./perf";
 import { EstadoAnimacao } from "./pausa";
 import { PiramideGlobo } from "./piramideGlobo";
+import { BASE_FONTE, BASE_TETO_VIVOS, urlDaBase, pedirNormal, NIVEL_MINIMO_DA_NORMAL } from "./mapaBase";
+import { MarcadoresDoGlobo } from "./globo/marcadores.ts";
+import { marcadorDeSismo, marcadorDeFoco, marcadorDeAr, marcadorDeCiclone, marcadorDeEstacao,
+  marcadorDeHospital, type Marcador } from "./marcadores/glifos";
 import { FronteirasGlobo } from "./fronteiras";
-import { calotaVisivel } from "./calota";
-import { ORDEM } from "./ordemDesenho";
+import { AreasGlobo } from "./areasGlobo";
+import { calotaVisivel, type JanelaVista } from "./calota";
+import { janelaDeSimulacao, MUNDO_INTEIRO } from "./globo/janelaVento.ts";
+
+/**
+ * A JANELA DE SIMULACAO DO VENTO ESTA DESLIGADA NO GLOBO. (23/09/2026)
+ *
+ * Ela existe para devolver resolucao ao rastro no zoom proximo, e no MAPA
+ * PLANO faz exatamente isso, sem efeito colateral: la a vista e um retangulo,
+ * a janela e o mesmo retangulo, e a textura cobre um plano.
+ *
+ * Na esfera ela produziu quatro regressoes visuais distintas, relatadas em
+ * capturas no mesmo dia:
+ *
+ *   1. metade do planeta sem vento, porque o criterio de troca era o do plano;
+ *   2. reticulado regular de particulas paradas, porque a janela encolhe o
+ *      passo da particula ate abaixo do representavel;
+ *   3. blocos retangulares piscando ao arrastar, porque cada troca apagava o
+ *      rastro acumulado;
+ *   4. uma camada tingida transbordando o disco do planeta.
+ *
+ * As tres primeiras tem conserto e estao consertadas. A quarta nao foi
+ * reproduzida aqui, e esse e o ponto: TRES rodadas de conserto sem conseguir
+ * olhar o resultado ja foram duas a mais do que se justifica. O comportamento
+ * conhecido-bom -- rastro do mundo inteiro, sempre -- volta a valer, e a
+ * decisao inteira continua testada em globo/janelaVento.ts para quando alguem
+ * puder verificar no navegador.
+ *
+ * Para reexaminar: trocar para `true`, abrir o globo, aproximar ate ~0,3 raio
+ * e arrastar. O que se espera e nitidez maior no rastro e nenhum bloco.
+ */
+const JANELA_NO_GLOBO = false;
+import { ORDEM, ordemDoMapaBase } from "./ordemDesenho";
 import { MalhaEscalar, type Escala as EscalaMalha } from "./malha/malha3d";
-import { materialTerra } from "./globo/terra.ts";
+import { materialTerra, materialDoTileDeBase,
+  texelDaNoiteEmPixels, fatorDeLuzes, TEXELS_DO_HALO } from "./globo/terra.ts";
 import { vetorSolar } from "./globo/sol.ts";
-import { criarAtmosfera, type Atmosfera } from "./globo/atmosfera.ts";
+import { criarAtmosfera, ALTURA as ALTURA_DA_ATMOSFERA, type Atmosfera } from "./globo/atmosfera.ts";
+import { planoDeCorte } from "./globo/profundidade.ts";
+import { alvoDaOrbita, empurrarParaFora, geoDoAlvo, pisoAbsoluto, limitesDeDolly } from "./globo/camera.ts";
+import {
+  intersecaoComEsfera, quaternioEntre, eixoEAngulo, deEixoEAngulo, TAU_INERCIA_S,
+  ALTITUDE_DO_ARRASTO_NO_CHAO, ROTACAO_LOCAL,
+} from "./globo/arrastoDoChao.ts";
+import { marcadoresDaVista } from "./marcadores/agrupamento.ts";
 import { criarVoo, deveAnimar, fadeDoVento, PARTIDA, CHEGADA, type Voo } from "./globo/entrada.ts";
 import { intersectarRelevo } from "./malha/picking.ts";
 import type { CampoEscalar } from "./malha/campo";
 import type { PontoCritico } from "./malha/extremos";
 
-const TEX = {
-  day: "https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg",
-  night: "https://unpkg.com/three-globe/example/img/earth-night.jpg",
-  bump: "https://unpkg.com/three-globe/example/img/earth-topology.png",
-  stars: "https://unpkg.com/three-globe/example/img/night-sky.png",
-  water: "https://unpkg.com/three-globe/example/img/earth-water.png",
-};
+// Locais, e não do unpkg: ver src/texturasDaTerra.ts.
+const TEX = TEXTURAS_DA_TERRA;
 
 // Os tipos de dado moram em `./tipos` desde que o motor 2D nasceu — assim o
 // mapa plano não precisa importar globe.gl só para saber o que é um WindGrid.
@@ -39,7 +90,7 @@ export type { Quake, WindGrid, PlaceLabel, LabelSets, IsobarSet, Fire };
 
 /** rotulo pronto para o DOM: `tier` escolhe o estilo em index.css */
 type LabelDatum = PlaceLabel & {
-  tier: "country" | "country-dim" | "state" | "state-dim" | "city";
+  tier: "country" | "country-dim" | "state" | "state-dim" | "city" | "area";
   alt: number;
   /** opacidade por centralidade: 1 no centro da vista, ~0,3 na borda do foco */
   op: number;
@@ -64,45 +115,25 @@ function llToVec3(lat: number, lng: number, r: number) {
 
 
 /**
- * FOCOS DE CALOR 
+ * FOCOS DE CALOR
+ *
+ * A rampa de brasa saiu daqui: ela agora é `BRASA` em
+ * `src/marcadores/glifos.ts`, com a escala logarítmica, o tamanho e a legenda
+ * juntos -- e valendo igual no globo e no mapa plano.
  */
-const EMBER: [number, [number, number, number]][] = [
-  [0.00, [176, 42, 16]],     // brasa: vermelho escuro, visível mas contido
-  [0.35, [236, 108, 24]],    // laranja
-  [0.68, [255, 190, 74]],    // amarelo-âmbar
-  [1.00, [255, 248, 232]],   // branco incandescente
-];
 
 const FIRE = {
-  /**
-   * Teto de ANÉIS
-   */
-  maxRings: 40,
-  /** FRP mínimo, em MW, para um foco merecer anel */
-  ringMinFrp: 120,
+  // O TETO DE ANÉIS saiu em 23/09/2026: cada foco virou um glifo animado (um
+  // sprite, desenhado por distância), e não há mais malha de anel para limitar.
+  // O que sobrou é o orçamento por altitude, que é o que impede a região
+  // aproximada de ficar vazia -- ver `selectFires` e test/fires.mjs.
   budget: { planetary: 600, regional: 1800, local: 4000 },
   norm: (frp: number) => Math.min(1, Math.log10(1 + Math.max(0, frp)) / 3.2),
 };
 
 /** interpola a rampa de brasa; devolve [r,g,b] em 0..255 */
-function emberColor(k: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, k));
-  if (t <= EMBER[0][0]) return EMBER[0][1];
-  for (let i = 1; i < EMBER.length; i++) {
-    const [v1, c1] = EMBER[i];
-    if (t > v1) continue;
-    const [v0, c0] = EMBER[i - 1];
-    const f = (t - v0) / (v1 - v0);
-    return [
-      Math.round(c0[0] + (c1[0] - c0[0]) * f),
-      Math.round(c0[1] + (c1[1] - c0[1]) * f),
-      Math.round(c0[2] + (c1[2] - c0[2]) * f),
-    ];
-  }
-  return EMBER[EMBER.length - 1][1];
-}
-
-const rgbCss = ([r, g, b]: [number, number, number]) => `rgb(${r},${g},${b})`;
+// A rampa de brasa e o rótulo do foco moram agora em `src/marcadores/glifos.ts`:
+// uma tabela só para o globo, o mapa plano e a legenda.
 
 /** anel pulsante. `rgb` ausente = laranja padrão dos sismos */
 interface RingDatum {
@@ -111,24 +142,6 @@ interface RingDatum {
   /** altura sobre a esfera: acompanha o relevo quando a malha 3D está no ar */
   alt: number;
   rgb?: string;
-}
-
-/**
- * Rótulo do foco
- */
-function fireLabel(f: Fire): string {
-  const conf = /^h/i.test(f.confidence) ? "alta"
-             : /^n/i.test(f.confidence) ? "nominal"
-             : /^l/i.test(f.confidence) ? "baixa"
-             : f.confidence || "—";
-  const linhas = [
-    `<b>${f.frp.toFixed(0)} MW</b> · potência radiativa`,
-    f.brightness ? `${f.brightness.toFixed(0)} K · temperatura de brilho` : null,
-    `confiança ${conf}`,
-    `${f.acqDate}${f.daynight === "N" ? " · passagem noturna" : " · passagem diurna"}`,
-    `VIIRS 375 m · NASA FIRMS`,
-  ].filter(Boolean);
-  return `<div class="fire-tip">${linhas.join("<br>")}</div>`;
 }
 
 // ---------------------------------------------------------------- imagery
@@ -163,6 +176,10 @@ const IMG_FRAG = /* glsl */ `
     float rim = pow(1.0 - abs(vN.z), 3.0);
     col += vec3(0.08, 0.12, 0.18) * rim * 0.35;
 
+    // saida: direta -- a amostra vem da textura de satelite e sai quase como entrou.
+    // Este arquivo nao usa sRGBparaLinear: nada aqui foi para o espaco linear,
+    // entao nao ha conversao a desfazer. A imagem aparece como o PNG da NASA,
+    // que e' o comportamento certo para observacao. Ver test/cor-saida.mjs.
     gl_FragColor = vec4(col, c.a * uOpacity * uFade);
   }
 `;
@@ -171,6 +188,10 @@ const WIND_FRAG = /* glsl */ `
   precision highp float;
   uniform sampler2D uMap;
   uniform float uOpacity;
+  // A JANELA DE SIMULACAO em UV global: x0, y0, largura, altura. O mundo
+  // inteiro e (0,0,1,1) e entao esta conta nao muda nada. Ver janelaDaCalota
+  // em src/projecao.ts, e setJanela em src/windGPU.ts.
+  uniform vec4 uJanela;
   varying vec3 vPos;
   varying vec3 vN;
   const float PI = 3.14159265359;
@@ -180,7 +201,12 @@ const WIND_FRAG = /* glsl */ `
     float lng = atan(vPos.x, vPos.z);
     vec2 uv = vec2(lng / (2.0 * PI) + 0.5, 0.5 - lat / PI);
 
-    vec4 c = texture2D(uMap, uv);
+    // fract em x porque a janela atravessa o antimeridiano quando se olha o
+    // Pacifico; em y nao, que ai nao ha volta -- o polo e o fim.
+    vec2 uvj = vec2(fract(uv.x - uJanela.x) / uJanela.z, (uv.y - uJanela.y) / uJanela.w);
+    if (uvj.x > 1.0 || uvj.y < 0.0 || uvj.y > 1.0) discard;
+
+    vec4 c = texture2D(uMap, uvj);
     if (c.a < 0.015) discard;
 
     // vN.z ~ 1 de frente para a camera, ~ 0 no limbo
@@ -192,6 +218,9 @@ const WIND_FRAG = /* glsl */ `
     // o rastro vira leque. Reduzimos ali em vez de exibir o artefato.
     float polar = 1.0 - smoothstep(0.86, 0.985, abs(vPos.y));
 
+    // saida: direta -- repassa o alvo de rastro do vento, que ja foi composto
+    // no espaco de exibicao pelo DRAW_FRAG de windGPU.ts. Converter de novo
+    // clarearia o rastro inteiro.
     gl_FragColor = vec4(c.rgb, c.a * uOpacity * limb * polar);
   }
 `;
@@ -216,6 +245,21 @@ export class GlobeEngine {
   // do dia aqui (`imgDia`) só para uma guarda que deixou de existir quando as
   // fronteiras passaram a usar esta mesma atualização de câmera.
   private piramide: PiramideGlobo | null = null;
+  /**
+   * O CAMPO DO GFS EM TILES (src/campoTiles.ts, server/campoTiles.js): uma
+   * pirâmide por campo, data e hora. Substitui a esfera de imagem única para
+   * os campos -- ela afundava 1,9 km pela corda de cada segmento e não
+   * acompanhava o zoom.
+   */
+  private piramideCampo: PiramideGlobo | null = null;
+  private chaveCampo: string | null = null;
+  // O MAPA DE BASE POR TILES: Sentinel-2 sem nuvens até ~10 m, com a luz do
+  // globo. Nasce quando o material da superfície existe (os tiles emprestam
+  // os uniformes dele). Ver server/index.js, /api/base.
+  private mapaBase: PiramideGlobo | null = null;
+  /** os marcadores de ocorrência, com glifo por fenômeno (src/marcadores) */
+  private marcadores: MarcadoresDoGlobo | null = null;
+  private rawCiclones: any[] = [];
   private imgMesh: THREE.Mesh | null = null;
   private imgMat: THREE.ShaderMaterial | null = null;
   private imgTex: THREE.Texture | null = null;
@@ -250,6 +294,10 @@ export class GlobeEngine {
   private labelData: LabelSets | null = null;
   private labelRaf = 0;
   private viewKey = "";
+  /** A janela de simulacao do vento em vigor. Mundo inteiro ate o zoom pedir. */
+  private janelaVento: Janela = MUNDO_INTEIRO;
+  /** Largura da vista em graus, para o vento saber ate onde tem o que dizer. */
+  private larguraDaVista = 360;
   // vetores unitarios pre-calculados: sem isso cada atualizacao de camera
   // refazia seno e cosseno para milhares de rotulos
   private lblVec = new Map<PlaceLabel, [number, number, number]>();
@@ -262,6 +310,15 @@ export class GlobeEngine {
    * Ver `src/fronteiras.ts`.
    */
   private fronteiras: FronteirasGlobo | null = null;
+  /** as estradas do OpenStreetMap; ver src/estradas.ts */
+  private estradas: FronteirasGlobo | null = null;
+  /** a última janela pedida às pirâmides; só diagnóstico (window.obsVista) */
+  private ultimaVista: { larguraGraus: number; larguraPx: number; dpr: number; aspecto: number } | null = null;
+  /** as ÁREAS do OpenStreetMap: conservação, terra indígena, uso e cobertura */
+  private areas: AreasGlobo | null = null;
+  private areasOn = true;
+  /** O que o painel de referências deixou na tela (src/referencias.ts). */
+  private referencias: EstadoDeReferencias = REFERENCIAS_PADRAO;
   private noticeFn: ((msg: string | null) => void) | null = null;
 
   // desempenho
@@ -292,14 +349,59 @@ export class GlobeEngine {
   private atmosfera: Atmosfera | null = null;
   /** o voo de abertura; null quando não há ou já acabou */
   private voo: Voo | null = null;
+  /** o zoom da roda em curso: altitude-alvo e o ponto sob o cursor (ver src/globo/zoomSuave.ts) */
+  private zoomRoda: { alvo: number; cursor: { lat: number; lng: number } | null } | null = null;
+  /** O lugar em torno do qual a câmera gira. Nulo = refazer no próximo quadro. */
+  private alvoAncorado: THREE.Vector3 | null = null;
+  /**
+   * Até quando a âncora é refeita a cada quadro (ms de performance.now). Um voo
+   * do globe.gl translada a câmera em 900 ms; ancorar no primeiro quadro
+   * deixava o alvo no lugar de PARTIDA, e a vista chegava olhando para trás.
+   */
+  private reancorarAte = 0;
+  /** Abaixo de ALTITUDE_DO_ARRASTO_NO_CHAO o esquerdo pega o chão (globo/arrastoDoChao.ts). */
+  private modoLocal = false;
+  /** O arrasto do chão em curso: o ponto agarrado e a última velocidade angular. */
+  private arrastoChao: { id: number; agarrado: THREE.Vector3; t: number; eixo: THREE.Vector3 | null; w: number } | null = null;
+  /** A inércia depois de soltar: giro em torno do centro da Terra, em rad/s. */
+  private inerciaChao: { eixo: THREE.Vector3; w: number; w0: number } | null = null;
+  /** Ponteiros apertados agora: dois ou mais é pinça, e a pinça é dos controles. */
+  private ponteirosAtivos = new Set<number>();
+  /** Tudo o que existe; o que vai para a tela sai daqui por zoom. */
+  private marcasBrutas: Marcador[] = [];
+  /** todos os ouvintes deste motor; ver src/ouvintes.ts */
+  private ouvintes = new AbortController();
   /** opacidade pedida pela interface, para o fade de entrada não sobrescrevê-la */
   private opacidadeVento = 1;
   /** com a malha 3D levantada, tudo que não é ela recua */
   private modoAnalise = false;
 
   // ------------------------------------------------------------- ciclo
+  /** o elemento que hospeda a tela; o cartão do marcador vive nele */
+  private palco: HTMLElement | null = null;
+
   mount(container: HTMLElement) {
-    this.g = (Globe as any)()(container)
+    const ouvir = ouvinteCom(container, this.ouvintes.signal);
+    this.palco = container;
+    // O CANVAS É PERMANENTE, O RENDERER NÃO. (E6.1)
+    //
+    // A D1 apurou que `three-render-objects` constrói o próprio
+    // `WebGLRenderer` e que `rendererConfig` são parâmetros de construção, e
+    // não injeção. Continua verdade. Mas quem é dono do CONTEXTO é o canvas:
+    // um canvas tem no máximo um, `getContext` repetido devolve o mesmo, e
+    // `rendererConfig` é repassado inteiro ao construtor do renderer -- onde
+    // `canvas` é uma opção aceita.
+    //
+    // Então o globe.gl constrói um renderer novo a cada montagem, o que é
+    // barato, sobre um contexto que já existe. Conferido na biblioteca: o
+    // `_destructor` chama `renderer.dispose()` e NÃO chama
+    // `forceContextLoss()`, então o contexto sobrevive à desmontagem.
+    //
+    // Sem isto, alternar entre globo e mapa gastava um contexto por troca --
+    // `GlobeViewport` constrói um motor novo a cada modo -- e o navegador nega
+    // por volta do décimo sexto.
+    contarEmprestimo('globo');
+    this.g = (Globe as any)({ rendererConfig: { canvas: telaDaSuperficie('globo'), antialias: true } })(container)
       .globeImageUrl(TEX.day)
       .bumpImageUrl(TEX.bump)
       .backgroundImageUrl(TEX.stars)
@@ -340,23 +442,76 @@ export class GlobeEngine {
       // problema porque já são `pointer-events: none`.
       const noPlaneta = (e: Event) => e.target instanceof HTMLCanvasElement;
 
-      container.addEventListener("pointerdown", (e: PointerEvent) => {
+      ouvir("pointerdown", (e: PointerEvent) => {
         if (e.button !== 0 || !noPlaneta(e)) return;
         apertado = true; andou = 0; px = e.clientX; py = e.clientY;
       });
-      container.addEventListener("pointermove", (e: PointerEvent) => {
+      ouvir("pointermove", (e: PointerEvent) => {
         if (!apertado) return;
         andou += Math.abs(e.clientX - px) + Math.abs(e.clientY - py);
         px = e.clientX; py = e.clientY;
       });
-      container.addEventListener("pointerup", (e: PointerEvent) => {
+      ouvir("pointerup", (e: PointerEvent) => {
         if (!apertado) return;
         apertado = false;
         if (andou > 5) return;
         const p = this.geoNoPonto(container, e.clientX, e.clientY);
         if (p) this.clickFn?.(p.lat, p.lng);
       });
-      container.addEventListener("pointercancel", () => { apertado = false; });
+      ouvir("pointercancel", () => { apertado = false; });
+    }
+
+    // ---- ARRASTAR DE PERTO É PEGAR O CHÃO ---------------------------------
+    //
+    // Ver src/globo/arrastoDoChao.ts. De perto (modoLocal) o esquerdo dos
+    // controles é PAN com o pan desligado -- ou seja, não faz nada -- e este
+    // bloco é quem anda: o ponto do chão agarrado fica sob o cursor. O
+    // direito, e Ctrl/Shift + esquerdo, giram e inclinam pelos controles.
+    {
+      const noPlaneta = (e: Event) => e.target instanceof HTMLCanvasElement;
+      ouvir("pointerdown", (e: PointerEvent) => {
+        // Primeiro dedo de um gesto novo: o que sobrou de um gesto anterior
+        // (um pointerup perdido) não pode virar uma pinça fantasma.
+        if (e.isPrimary) this.ponteirosAtivos.clear();
+        this.ponteirosAtivos.add(e.pointerId);
+        if (this.ponteirosAtivos.size > 1) { this.soltarChao(false); return; }
+        if (!this.modoLocal || !noPlaneta(e)) return;
+        if (e.pointerType === "mouse" && (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey || e.altKey)) return;
+        const p = this.pontoDoChaoNaTela(container, e.clientX, e.clientY);
+        if (!p) return;   // fora do disco: não há chão para pegar
+        this.cancelarEntrada();
+        this.zoomRoda = null;
+        this.inerciaChao = null;
+        this.arrastoChao = { id: e.pointerId, agarrado: p, t: performance.now(), eixo: null, w: 0 };
+        this.interacting = true;
+        this.wake();
+      });
+      ouvir("pointermove", (e: PointerEvent) => {
+        const a = this.arrastoChao;
+        if (!a || e.pointerId !== a.id) return;
+        const p = this.pontoDoChaoNaTela(container, e.clientX, e.clientY);
+        if (!p) return;   // cursor saiu do disco: espera ele voltar
+        const q = quaternioEntre(p, a.agarrado);
+        const { eixo, angulo } = eixoEAngulo(q);
+        const agora = performance.now();
+        const dt = Math.max(0.004, (agora - a.t) / 1000);
+        a.t = agora;
+        if (!(angulo > 0)) return;
+        this.girarCamera(q);
+        // Velocidade suavizada: um evento isolado mais rápido não pode virar
+        // o arremesso inteiro na hora de soltar.
+        a.eixo = new THREE.Vector3(eixo.x, eixo.y, eixo.z);
+        a.w = a.w ? 0.5 * a.w + 0.5 * (angulo / dt) : angulo / dt;
+      });
+      const soltar = (e: PointerEvent) => {
+        this.ponteirosAtivos.delete(e.pointerId);
+        const a = this.arrastoChao;
+        if (!a || e.pointerId !== a.id) return;
+        // Só há arremesso se a mão ainda andava ao soltar (80 ms).
+        this.soltarChao(performance.now() - a.t < 80);
+      };
+      ouvir("pointerup", soltar);
+      ouvir("pointercancel", soltar);
     }
 
     // ---- COORDENADA SOB O PONTEIRO ----------------------------------------
@@ -381,7 +536,7 @@ export class GlobeEngine {
       container.style.cursor = p ? "crosshair" : "";
     };
 
-    container.addEventListener("pointermove", (e: PointerEvent) => {
+    ouvir("pointermove", (e: PointerEvent) => {
       if (!this.hoverFn) return;
       // Sobre o cartão, a leitura contínua PARA em vez de reportar o ponto que
       // está escondido atrás dele. Um número que muda enquanto você lê o
@@ -390,10 +545,29 @@ export class GlobeEngine {
       this.hoverXY = { x: e.clientX, y: e.clientY };
       if (!this.hoverRaf) this.hoverRaf = requestAnimationFrame(geoNoPonteiro);
     });
-    container.addEventListener("pointerleave", () => {
+    ouvir("pointerleave", () => {
       this.hoverXY = null;
       this.hoverFn?.(null);
+      this.mostrarRotulo(null);
       container.style.cursor = "";
+    });
+
+    // O RÓTULO DO MARCADOR, que antes vinha do `pointLabel` do globe.gl.
+    //
+    // Trocar os pontos por glifos teria levado a informação junto: um mapa
+    // bonito que não diz o que mostra é um retrocesso. O acerto é feito na
+    // própria camada (`procurar`), com raio proporcional ao tamanho do
+    // símbolo, e o cartão é um div sobre a tela -- sem dependência nova.
+    ouvir("pointermove", (e: PointerEvent) => {
+      if (!this.marcadores || !this.g || !(e.target instanceof HTMLCanvasElement)) { this.mostrarRotulo(null); return; }
+      const r = (e.target as HTMLCanvasElement).getBoundingClientRect();
+      const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      const cam = this.g.camera?.();
+      if (!cam) return;
+      const raio = new THREE.Raycaster();
+      raio.setFromCamera(ndc, cam);
+      const m = this.marcadores.procurar(raio);
+      this.mostrarRotulo(m ? { texto: m.rotulo, x: e.clientX - r.left, y: e.clientY - r.top } : null);
     });
 
     // ---- AFORDÂNCIA E SEGUNDO VERBO ---------------------------------------
@@ -407,7 +581,7 @@ export class GlobeEngine {
     //
     // O cursor sai do MESMO cálculo do hover, então ele custa zero: a
     // coordenada já foi resolvida para a leitura contínua da régua.
-    container.addEventListener("dblclick", (e: MouseEvent) => {
+    ouvir("dblclick", (e: MouseEvent) => {
       if (!(e.target instanceof HTMLCanvasElement)) return;
       const p = this.geoNoPonto(container, e.clientX, e.clientY);
       if (!p) return;
@@ -454,31 +628,100 @@ export class GlobeEngine {
     }
 
     const c = this.g.controls();
+    // A RODA É NOSSA, E NÃO DO OrbitControls. Ver src/globo/zoomSuave.ts: o
+    // globe.gl reescreve zoomSpeed a cada movimento, e o dolly dele anda pela
+    // distância ao centro da Terra -- perto do chão, 80% da altitude por clique.
+    // Captura no contêiner: chega antes do ouvinte do canvas, que nem vê o
+    // evento. O pinça do toque continua com os controles.
+    const naRoda = (e: WheelEvent) => {
+      if (this.disposed || !this.g) return;
+      e.preventDefault(); e.stopPropagation();
+      this.cancelarEntrada();
+      this.inerciaChao = null;
+      const ctl = this.g.controls(), raio = this.g.getGlobeRadius();
+      const min = ctl.minDistance / raio - 1, max = Math.min(12, ctl.maxDistance / raio - 1);
+      const base = this.zoomRoda?.alvo ?? this.g.pointOfView().altitude;
+      const alvo = alvoDaRoda(base, deltaEmPixels(e.deltaY, e.deltaMode), min, max);
+      this.zoomRoda = { alvo, cursor: this.geoNoPonto(container, e.clientX, e.clientY) };
+      this.wake();
+    };
+    ouvir("wheel", naRoda, { capture: true, passive: false });
     c.autoRotate = false;
     c.autoRotateSpeed = 0.35;
     c.enableDamping = true;
 
-    c.addEventListener("change", () => { this.wake(); this.scheduleLOD(); });
+    // Este ouvinte roda DEPOIS do do globe.gl, que zera o alvo e reescreve
+    // rotateSpeed a cada movimento (ver globo/arrastoDoChao.ts). O alvo volta
+    // para a âncora aqui, no mesmo evento, antes que um update o leia zerado.
+    c.addEventListener("change", () => { this.restaurarAlvo(); this.wake(); this.scheduleLOD(); });
     c.addEventListener("start", () => {
       // O PRIMEIRO TOQUE MANDA. Uma abertura que ignora a pessoa por dois
       // segundos e meio é indistinguível de uma tela travada.
       this.cancelarEntrada();
+      // ARRASTAR CANCELA O ZOOM DA RODA. (15/10/2026) O zoom da roda puxa o
+      // centro da vista para o ponto que estava sob o cursor, quadro a quadro,
+      // até a altitude chegar ao alvo (~1 s). Arrastando nesse meio tempo, cada
+      // quadro desfazia um pedaço do arrasto -- o "volta para o tile" do relato.
+      this.zoomRoda = null;
+      this.inerciaChao = null;
       this.interacting = true;
-      const rnd = this.g?.renderer?.();
-      rnd?.setPixelRatio(Math.min(this.baseDpr, TIERS[this.perf.tier].dpr) * 0.7);
+      // A DENSIDADE NÃO CAI MAIS AO ARRASTAR. Ela descia para 0,7 no começo de
+      // todo gesto e voltava no fim: `setPixelRatio` realoca o canvas, e de
+      // perto -- com a imagem de 10 m na tela -- cada arrasto começava e
+      // terminava com um quadro borrado. Era a outra metade do "pisca". Quem
+      // baixa a densidade por desempenho é o degrau de qualidade (perf.ts),
+      // medindo os quadros, e não o gesto.
       this.wake();
     });
     c.addEventListener("end", () => {
       this.interacting = false;
-      const rnd = this.g?.renderer?.();
-      rnd?.setPixelRatio(Math.min(this.baseDpr, TIERS[this.perf.tier].dpr));
     });
 
     this.tuneRenderer();
     const raio = this.g.getGlobeRadius();
     this.piramide = new PiramideGlobo(this.g.scene(), { raio });
-    this.fronteiras = new FronteirasGlobo(this.g.scene(), { raio });
+    // ACIMA DE TUDO, inclusive da malha 3D: ocorrência tapada por casca é
+    // ocorrência que não existe para quem olha. Ver src/ordemDesenho.ts.
+    this.marcadores = new MarcadoresDoGlobo(this.g.scene(), { raio, ordem: ORDEM.MALHA + 1 });
+    // Raio por nível: ver elevacaoDeLinha em globo/cascas.ts.
+    this.fronteiras = new FronteirasGlobo(this.g.scene(), { raio, elevacao: (z) => elevacaoDeLinha(CASCA.fronteiras, z) });
     this.fronteiras.onAviso((m) => this.noticeFn?.(m));
+    // AS ESTRADAS, na mesma pirâmide, na casca delas (globo/cascas.ts).
+    this.estradas = new FronteirasGlobo(this.g.scene(), { raio, url: urlDasEstradas, peso: PESO_ESTRADAS,
+      fonte: FONTE_ESTRADAS, nivelMin: NIVEL_MIN_ESTRADAS, piso: false, elevacao: (z) => elevacaoDeLinha(CASCA.estradas, z),
+      ordem: ORDEM.FRONTEIRAS - 0.05, tetoVivos: 60 });
+    this.estradas.onAviso((m) => this.noticeFn?.(m ? `estradas: ${m}` : null));
+    // AS ÁREAS, na mesma pirâmide, na casca delas. Casca FIXA e não por nível
+    // como as linhas: o afundamento da corda aqui é resolvido pela grade de
+    // recorte do servidor, não pela altura. Ver server/areas.js.
+    this.areas = new AreasGlobo(this.g.scene(), { raio, elevacao: CASCA.areas, ordem: ORDEM.AREAS });
+    this.areas.onAviso((m) => this.noticeFn?.(m ? `áreas: ${m}` : null));
+    // Os tiles de área chegam DEPOIS do movimento de câmera que os pediu, e os
+    // rótulos deles saem de `applyLOD`. Sem este aviso eles nunca apareceriam.
+    this.areas.onMudanca(() => this.applyLOD(true));
+    this.areas.definirVisivel(this.areasOn);
+    // As referências podem ter chegado antes das camadas existirem.
+    this.aplicarReferencias();
+    // Gancho de leitura para as sondas de navegador, como o do mapa de base.
+    (window as unknown as Record<string, unknown>).obsAreas = () => this.areas?.diagnostico() ?? null;
+    (window as unknown as Record<string, unknown>).obsMapaBase = () => this.diagnosticoDaBase();
+    // A JANELA REAL, que não é a do navegador: o painel lateral tira largura,
+    // e o orçamento de tiles sai dela. Sem este gancho, a sonda do zoom media
+    // com uma largura inventada e a medição não reproduzia o relato.
+    (window as unknown as Record<string, unknown>).obsVista = () => this.ultimaVista;
+    // O CUSTO DE DESENHO DO QUADRO. Sem isto, "otimizei o render" é opinião:
+    // chamadas de desenho e triângulos são o que de fato se paga por quadro.
+    // O renderizador em si, para a sonda poder zerar o contador por quadro.
+    (window as unknown as Record<string, unknown>).obsRenderer = () => this.g?.renderer?.() ?? null;
+    (window as unknown as Record<string, unknown>).obsRender = () => {
+      const r = this.g?.renderer?.();
+      if (!r) return null;
+      const i = r.info;
+      return { chamadas: i.render.calls, triangulos: i.render.triangles,
+        pontos: i.render.points, linhas: i.render.lines,
+        geometrias: i.memory.geometries, texturas: i.memory.textures,
+        programas: i.programs?.length ?? 0 };
+    };
     this.malha = new MalhaEscalar(this.g.scene(), { raio });
     this.atmosfera = criarAtmosfera({ raio });
     this.g.scene().add(this.atmosfera.mesh);
@@ -542,25 +785,83 @@ export class GlobeEngine {
           // aplicaria uma curva gama a um número que não é luminância.
           tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
           tex.anisotropy = 8;
+          // REPETIR EM LONGITUDE. (15/10/2026) O tile de base que atravessa o
+          // antimeridiano e desenhado fora de -180..180 de proposito (ver
+          // tilesEm em tiles.ts: o tile ao leste de 179 e desenhado em 181), e
+          // a coordenada global dele sai de 0..1. Com o padrao do three
+          // (borda esticada), noite, agua e relevo desses tiles eram a coluna
+          // de 180 graus repetida. Na bancada, camera em 35N -172 as 08 UTC:
+          // doze tiles com faixa fora de -180..180, e o Japao do outro lado
+          // da linha aparecia SEM luz de cidade nenhuma no crepusculo; com a
+          // repeticao, as luzes de Hokkaido e Honshu voltam (cap/am_diff.png).
+          // So em u: em v a textura acaba nos polos, e repetir em v poria a
+          // Antartida acima do polo norte.
+          tex.wrapS = THREE.RepeatWrapping;
           ok(tex);
         }, undefined, () => erro(new Error(`falha ao carregar ${url}`)));
       });
 
+    // A NOITE NÃO SEGURA MAIS A ABERTURA. (15/10/2026)
+    //
+    // Este `Promise.all` esperava as QUATRO texturas, e só então criava o
+    // material, o MAPA DE BASE, o sol e o primeiro pedido de tile. A de noite
+    // é a mais cara da lista -- 4096x2048, que são 32 MB de RGBA para a GPU
+    // engolir -- e é a única que o primeiro quadro pode não mostrar: com o
+    // lado iluminado virado para a câmera ela não aparece em pixel nenhum.
+    //
+    // Medido no perfil de CPU da abertura (tools/sonda-perfil.mjs): envio de
+    // textura era o maior item da linha principal, com `onFirstUse` em 442 ms
+    // e `texSubImage2D` em 287 ms de ~1.100 ms de bloqueio. Segurar a
+    // pirâmide de satélite atrás de uma textura invisível é o pior dos dois
+    // mundos: a tela congela E demora mais para ficar nítida.
+    //
+    // Agora ela entra DEPOIS, trocando o uniform. Nenhum pixel muda de valor;
+    // muda quando ele chega. Até lá o lado noturno usa um preto de 1x1, que é
+    // o que ele já seria sem as luzes de cidade.
     Promise.all([
       carregar(TEX.day, true),
-      carregar(TEX.night, true),
       carregar(TEX.water, false),
       carregar(TEX.bump, false),
-    ]).then(([dia, noite, agua, relevo]) => {
+    ]).then(([dia, agua, relevo]) => {
       if (this.disposed || !this.g) {
-        for (const t of [dia, noite, agua, relevo]) t.dispose();
+        for (const t of [dia, agua, relevo]) t.dispose();
         return;
       }
+      // 1x1 preto: o lado noturno sem luzes de cidade, que é o estado honesto
+      // enquanto elas não chegaram.
+      const noite = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+      noite.colorSpace = THREE.SRGBColorSpace;
+      noite.needsUpdate = true;
       const mat = materialTerra({ dia, noite, agua, relevo });
       this.terra = mat;
+      // ------------------------------------------------------------------
+      // INSTRUMENTO: os uniforms da Terra, alcançáveis do console.
+      // ------------------------------------------------------------------
+      // Isto existe porque em 23/09/2026 apareceu um artefato -- manchas
+      // escuras que mudam de desenho a cada movimento da câmera -- e quatro
+      // tentativas de identificá-lo POR CAPTURA erraram a camada. Ler pixels
+      // numa imagem não distingue qual termo do shader os produziu; desligar
+      // um termo de cada vez distingue em segundos.
+      //
+      // Não é código de depuração esquecido: é o mesmo princípio dos
+      // instantâneos de contexto e de quadro (src/render/). Custa uma
+      // referência e devolve a diferença entre medir e supor.
+      (window as unknown as { __terra?: unknown }).__terra = mat.uniforms;
       this.g.globeMaterial(mat);
+      this.criarMapaBase();
       this.applySun();
+      this.atualizarPiramide(true);
       this.wake();
+
+      // As luzes de cidade, fora do caminho da primeira pintura. A falha aqui
+      // é de UMA camada: o globo continua inteiro, só sem luzes à noite.
+      carregar(TEX.night, true).then((luzes) => {
+        if (this.disposed || this.terra !== mat) { luzes.dispose(); return; }
+        const antiga = mat.uniforms.uNoite.value as THREE.Texture | null;
+        mat.uniforms.uNoite.value = luzes;
+        antiga?.dispose();
+        this.wake();
+      }).catch((e) => console.warn("[globe] sem luzes de cidade:", e.message));
     }).catch((e) => {
       // Declarado, não silencioso: sem isto a Terra volta a ser uma bola de
       // bilhar e ninguém sabe por quê.
@@ -618,12 +919,26 @@ export class GlobeEngine {
       }
 
       this.tickEntrada(t);
+      this.tickZoom(dt);
+      this.tickChao(dt);
+      // A CÂMERA SOLTA DO NÚCLEO vem antes de tudo o que lê a câmera.
+      this.tickCamera();
+      // Os glifos animam: o sismo pulsa, o ciclone gira, o fogo tremula.
+      this.marcadores?.tick(t / 1000);
       this.tickImagery(dt);
       this.tickWind(dt);
       this.tickCurrents(dt);
 
+      // A ENTRADA DOS TILES é animação como qualquer outra: enquanto houver
+      // tile subindo de transparente a opaco, o laço não pode dormir.
+      // Sem atalho de ||: cada pirâmide precisa do próprio passo de entrada.
+      const tb = this.mapaBase?.tick(dt) ?? false, ti = this.piramide?.tick(dt) ?? false;
+      const tc = this.piramideCampo?.tick(dt) ?? false;
+      const entrando = tb || ti || tc;
+      // Marcador na tela é animação: o laço não pode dormir enquanto houver um.
+      const marcando = (this.marcadores?.quantidade ?? 0) > 0;
       const animating = this.windOn || this.currentsOn || this.imgFade < 1 || this.interacting
-        || !!this.voo;
+        || entrando || marcando || !!this.voo || !!this.zoomRoda || !!this.inerciaChao || !!this.arrastoChao;
       if (animating) this.anim.animando();
       else this.anim.ocioseou(90);
 
@@ -632,6 +947,27 @@ export class GlobeEngine {
       this.raf = requestAnimationFrame(step);
     };
     this.raf = requestAnimationFrame(step);
+  }
+
+  /**
+   * O cartão do marcador. Nasce só quando o primeiro rótulo aparece -- quem
+   * nunca passa o mouse não paga um nó a mais no documento.
+   */
+  private cartao: HTMLDivElement | null = null;
+  private mostrarRotulo(r: { texto: string; x: number; y: number } | null) {
+    if (!r) { if (this.cartao) this.cartao.style.display = "none"; return; }
+    if (!this.cartao) {
+      const d = document.createElement("div");
+      d.className = "marcador-cartao";
+      this.palco?.appendChild(d);
+      this.cartao = d;
+    }
+    this.cartao.textContent = r.texto;
+    this.cartao.style.display = "block";
+    // 14 px à direita e acima do cursor: fora da ponta da seta e fora do
+    // próprio símbolo, que é o que se está tentando ler.
+    this.cartao.style.left = `${r.x + 14}px`;
+    this.cartao.style.top = `${r.y - 12}px`;
   }
 
   /** Dormir e acordar moram em `./pausa`, com teste próprio. */
@@ -717,17 +1053,27 @@ export class GlobeEngine {
     const lat: number = pov?.lat ?? 0;
     const lng: number = pov?.lng ?? 0;
 
+    this.ajustarCamera(alt);
+
     // A PIRÂMIDE VEM ANTES DO CORTE POR `viewKey`. Aquela chave é quantizada em
     // 6° de latitude e longitude, granularidade pensada para rótulo — que não
     // muda com um arrasto pequeno. Tile muda: no nível 7 um tile tem 1,4° de
     // lado, e esperar 6° de movimento deixaria metade da tela sem imagem.
     this.atualizarPiramide();
 
-    const key = `${Math.round(lat / 6)}:${Math.round(lng / 6)}:${Math.round(alt * 20)}`;
+    // A CHAVE ACOMPANHA A ALTITUDE. (15/10/2026) Era 6 graus de lat/lng e
+    // degraus de 0,05 R de altitude: abaixo de 0,025 R a chave nunca mudava --
+    // nem andando 600 km, nem descendo de 160 km a 1 km --, e os rótulos
+    // ficavam com a altura e a seleção de onde a vista ESTAVA. Agora o passo
+    // em graus é proporcional à altitude (6 graus no planeta inteiro, ~0,1 a
+    // 20 km) e a altitude entra em terços de oitava.
+    const passo = Math.min(6, Math.max(0.05, alt * 30));
+    const key = `${Math.round(lat / passo)}:${Math.round(lng / passo)}:${passo.toFixed(2)}:${Math.round(alt * 20)}:${Math.round(Math.log2(Math.max(alt, 1e-5)) * 3)}`;
     if (!force && key === this.viewKey) return;
     this.viewKey = key;
 
     const [cx, cy, cz] = this.vecOf(lat, lng);
+    const eBase = this.eBaseAtual();
 
     // ---- focos de calor ---------------------------------------------------
     if (this.rawFiresAll.length) {
@@ -746,6 +1092,7 @@ export class GlobeEngine {
     const focusDot = alt > 1.5 ? 0.42 : alt > 0.7 ? 0.66 : 0.86;
 
     const consider = (p: PlaceLabel, tier: LabelDatum["tier"], a: number, imp: number) => {
+      if (rotuloOculto(this.referencias, tier)) return;
       const v = this.lblVec.get(p);
       if (!v) return;
       const d = v[0] * cx + v[1] * cy + v[2] * cz;
@@ -773,6 +1120,37 @@ export class GlobeEngine {
       }
     }
 
+    // ---- rotulos de AREA -------------------------------------------------
+    // Eles entram na MESMA lista de candidatos dos toponimos, e nao numa
+    // camada propria, porque o que eles disputam e o mesmo recurso: pixel
+    // livre perto do centro da vista. Duas listas independentes voltariam a
+    // produzir o atropelo que a regra de separacao abaixo existe para impedir.
+    //
+    // `imp` e INVERSO -- a ordenacao poe o MENOR na frente --, entao area
+    // grande recebe imp pequeno. A escala de 4.000 km2 e a ordem de grandeza
+    // de uma unidade de conservacao federal brasileira: o Jau tem 22.700, uma
+    // APA metropolitana tem algumas centenas.
+    //
+    // A FAIXA 0,10 a 0,35 foi MEDIDA, e a primeira (1,25 a 0,30) estava errada.
+    // Com ela, nenhum nome de area aparecia no zoom fechado: numa vista de 2
+    // graus cabem ~16 rotulos pela regra de separacao, e as cidades de rank 1 a
+    // 8 -- que tem imp 0,25 a 2,0 -- tomavam todas as vagas. Medido em
+    // 14/10/2026 sobre Sao Paulo: 20 nomes de area disponiveis, 0 na tela.
+    // Nesta faixa, a maior area fica logo acima da capital e a menor logo
+    // abaixo dela, que e a ordem que se quer: o parque que ocupa a vista ganha
+    // da cidade pequena, e nunca da grande.
+    if (this.areasOn && !rotuloOculto(this.referencias, "area")) {
+      for (const r of this.areas?.rotulos() ?? []) {
+        const v = this.vecOf(r.lat, r.lng);
+        const d = v[0] * cx + v[1] * cy + v[2] * cz;
+        if (d < focusDot) continue;
+        cand.push({
+          p: { name: r.name, lat: r.lat, lng: r.lng }, tier: "area",
+          alt: 0.005, imp: 0.35 - 0.25 * Math.min(1, r.km2 / 4000), v, dot: d,
+        });
+      }
+    }
+
     // centralidade pesa mais que importancia: o pedido e destacar o centro
     cand.sort((a, b) => (b.dot * 3 - b.imp) - (a.dot * 3 - a.imp));
 
@@ -787,12 +1165,26 @@ export class GlobeEngine {
     // trocou o assunto de lugar.
     const sepDeg = Math.max(0.45, alt * (this.modoAnalise ? 7.0 : 4.6));
     const minSep = Math.cos((sepDeg * Math.PI) / 180);
+    // SEPARACAO PROPRIA PARA NOME DE AREA.
+    //
+    // O piso de 0,45 grau foi medido para TOPONIMO, que e um ponto: dois
+    // nomes de cidade a menos disso se tocam. Nome de area e outra coisa --
+    // ele marca uma REGIAO, e numa vista de 2 graus (altitude 0,02) o piso de
+    // 0,45 deixava passar um nome e matava todos os outros. Medido em
+    // 14/10/2026: zero rotulos de area na captura sobre Sao Paulo, com 20
+    // disponiveis.
+    //
+    // O piso menor vale so entre AREAS. Contra um toponimo continua valendo o
+    // de cima: nome de parque por cima de nome de cidade seria trocar uma
+    // falta por outra.
+    const minSepArea = Math.cos((Math.max(0.10, alt * 2.0) * Math.PI) / 180);
 
     const kept: Cand[] = [];
     for (const c of cand) {
       let clash = false;
       for (const k of kept) {
-        if (c.v[0] * k.v[0] + c.v[1] * k.v[1] + c.v[2] * k.v[2] > minSep) { clash = true; break; }
+        const limite = c.tier === "area" && k.tier === "area" ? minSepArea : minSep;
+        if (c.v[0] * k.v[0] + c.v[1] * k.v[1] + c.v[2] * k.v[2] > limite) { clash = true; break; }
       }
       if (clash) continue;
       kept.push(c);
@@ -812,7 +1204,10 @@ export class GlobeEngine {
       // profundidade em algumas placas.
       out.push({
         ...c.p, tier: c.tier,
-        alt: c.alt + this.alturaRelevoEm(c.p.lat, c.p.lng),
+        // Na imagem de base, mais um fio proporcional à altitude: ver
+        // alturaDoRotulo em globo/cascas.ts. Era c.alt fixo (25 a 51 km),
+        // acima da câmera em qualquer vista local.
+        alt: alturaDoRotulo(c.alt, alt, eBase) + this.alturaRelevoEm(c.p.lat, c.p.lng),
         op: +op.toFixed(2),
       });
     }
@@ -831,7 +1226,7 @@ export class GlobeEngine {
               name: `${c.kind === "L" ? "B" : "A"} ${Math.round(c.hPa)}`,
               lat: c.lat, lng: c.lng,
               tier: c.kind === "L" ? "iso-low" : "iso-high",
-              alt: 0.014 + this.alturaRelevoEm(c.lat, c.lng),
+              alt: alturaDoRotulo(0.014, alt, eBase) + this.alturaRelevoEm(c.lat, c.lng),
               op: 1,
             } as unknown as LabelDatum & { alt: number; op: number });
           }
@@ -971,6 +1366,12 @@ export class GlobeEngine {
   }
   setAutoRotate(on: boolean) { if (this.g) this.g.controls().autoRotate = on; }
   flyTo(lat: number, lng: number, altitude = 1.6) {
+    // VOO: a âncora é refeita a cada quadro enquanto a câmera translada. Só
+    // anulá-la aqui a refazia no PRIMEIRO quadro -- no lugar de partida -- e a
+    // vista chegava olhando para trás, girando em torno de onde estava.
+    this.alvoAncorado = null;
+    this.inerciaChao = null;
+    this.reancorarAte = performance.now() + 900 + 100;
     this.g?.pointOfView({ lat, lng, altitude }, 900);
   }
 
@@ -1071,6 +1472,30 @@ export class GlobeEngine {
     if (!id) { this.clearImagery(); return; }
     if (!this.g) return;
 
+    // CAMPO DO GFS: pirâmide de tiles, e não a esfera de imagem única. Ver
+    // src/campoTiles.ts. A esfera fica para as camadas de imagem do GIBS.
+    const campo = lerUrlDeCampo(id);
+    if (campo) {
+      if (this.imgMesh) this.imgMesh.visible = false;
+      this.piramide?.definirCamada(null, "");
+      const chave = chaveDoCampo(campo);
+      if (chave !== this.chaveCampo || !this.piramideCampo) {
+        this.piramideCampo?.dispose();
+        this.chaveCampo = chave;
+        this.piramideCampo = new PiramideGlobo(this.g.scene(), {
+          raio: this.g.getGlobeRadius(),
+          urlDoTile: (t) => urlDoTileDeCampo(campo, t),
+          fonte: FONTE_CAMPO,
+          tetoVivos: 120,
+        });
+      }
+      this.piramideCampo.definirOpacidade(opacity);
+      this.atualizarPiramide(true);
+      this.wake();
+      return;
+    }
+    this.descartarCampo();
+
     if (!this.imgMesh) {
       this.imgMat = new THREE.ShaderMaterial({
         vertexShader: IMG_VERT,
@@ -1084,7 +1509,7 @@ export class GlobeEngine {
         depthWrite: false,
         depthTest: false,
       });
-      const geo = new THREE.SphereGeometry(this.g.getGlobeRadius() * 1.001, 128, 64);
+      const geo = new THREE.SphereGeometry(this.g.getGlobeRadius() * CASCA.imagem, 128, 64);
       this.imgMesh = new THREE.Mesh(geo, this.imgMat);
       this.imgMesh.renderOrder = ORDEM.IMAGEM;
       this.imgMesh.visible = false;
@@ -1204,15 +1629,62 @@ export class GlobeEngine {
    * antigo até o próximo recarregamento de tile.
    */
   private sincronizarRelevo() {
-    this.fronteiras?.definirRelevo(
-      this.malhaOn && this.malha ? (lat, lng) => this.alturaRelevoEm(lat, lng) : null,
-    );
+    const seguir = this.malhaOn && this.malha ? (lat: number, lng: number) => this.alturaRelevoEm(lat, lng) : null;
+    this.fronteiras?.definirRelevo(seguir);
+    // As estradas e as áreas são geometria persistida pelo mesmo motivo das
+    // fronteiras, e por isso precisam do mesmo aviso. As estradas faltavam
+    // aqui desde que a malha 3D passou a levantar: com a superfície de análise
+    // no ar elas ficavam enterradas nela.
+    this.estradas?.definirRelevo(seguir);
+    this.areas?.definirRelevo(seguir);
     // Isóbaras são geometria persistida como as fronteiras, mas sem caminho de
     // reposicionamento incremental: refazê-las é uma passada sobre alguns
     // milhares de pontos, e acontece só quando o relevo muda — não por quadro.
     if (this.isobarsOn && this.isobarData) this.setIsobars(this.isobarData);
     this.refreshPointsAndRings();
     this.applyLOD(true);
+  }
+
+  /**
+   * AS REFERÊNCIAS DO MAPA, uma a uma: costa, países, estados, cidades,
+   * vias e classes de área. Ver src/referencias.ts -- a tabela é a mesma do
+   * mapa plano.
+   */
+  setReferencias(e: EstadoDeReferencias) {
+    this.referencias = e;
+    this.aplicarReferencias();
+    this.applyLOD(true);
+    this.wake();
+  }
+
+  private aplicarReferencias() {
+    const e = this.referencias;
+    this.fronteiras?.definirClassesOcultas(fronteirasOcultas(e));
+    this.estradas?.definirClassesOcultas(viasOcultas(e));
+    this.areas?.definirClassesOcultas(areasOcultas(e));
+  }
+
+  /**
+   * Liga ou desliga a camada de área.
+   *
+   * Desligar tambem para de PEDIR tile: uma camada invisivel que continua
+   * baixando gasta cota para nada, e a regra do CLAUDE.md e de 1/4 do limite.
+   */
+  setAreas(on: boolean) {
+    this.areasOn = on;
+    this.areas?.definirVisivel(on);
+    this.applyLOD(true);
+  }
+
+  /**
+   * O que existe neste ponto, segundo a camada de area.
+   *
+   * Da mais especifica para a mais ampla. E a pergunta que transforma o
+   * desenho em informacao: "voce esta na APA Capivari-Monos, dentro da mancha
+   * urbana de Sao Paulo".
+   */
+  areaNoPonto(lat: number, lng: number) {
+    return this.areas?.noPonto(lat, lng) ?? [];
   }
 
   private aplicarModoAnalise(on: boolean) {
@@ -1246,12 +1718,20 @@ export class GlobeEngine {
   setImageryOpacity(o: number) {
     if (this.imgMat) this.imgMat.uniforms.uOpacity.value = o;
     this.piramide?.definirOpacidade(o);
+    this.piramideCampo?.definirOpacidade(o);
   }
 
   private clearImagery() {
     if (this.imgMesh) this.imgMesh.visible = false;
     this.imgFade = 0;
     this.piramide?.definirCamada(null, "");
+    this.descartarCampo();
+  }
+
+  private descartarCampo() {
+    this.piramideCampo?.dispose();
+    this.piramideCampo = null;
+    this.chaveCampo = null;
   }
 
   /**
@@ -1261,6 +1741,151 @@ export class GlobeEngine {
    * há nada a fazer: a `PiramideGlobo` sai na primeira linha se não houver
    * camada, e `planoDeTiles` é aritmética sobre meia dúzia de números.
    */
+  /**
+   * Diagnóstico do mapa de base, para medir sem adivinhar: quantos tiles
+   * vivos, quantos já com relevo próprio, e o nível desenhado.
+   * Exposto em `window.obsMapaBase` (só leitura).
+   */
+  diagnosticoDaBase() {
+    const p = this.mapaBase;
+    if (!p) return null;
+    let comNormal = 0, total = 0;
+    p.grupoDeTiles.traverse((o) => {
+      const m = (o as THREE.Mesh).material as THREE.ShaderMaterial | undefined;
+      if (!m?.uniforms?.uTemNormalTile) return;
+      total++;
+      if (m.uniforms.uTemNormalTile.value > 0.5) comNormal++;
+    });
+    // VISIVEIS, e nao so vivos: desde 14/10/2026 os niveis de reserva param
+    // de desenhar quando o nivel atual esta completo, e sem este numero nao
+    // da para distinguir 'a base sumiu' de 'a reserva foi escondida'.
+    let visiveis = 0;
+    for (const o of p.grupoDeTiles.children) if ((o as THREE.Mesh).visible) visiveis++;
+    return { vivos: p.vivos, pintados: p.pintados, visiveis, grupo: p.grupoDeTiles.visible,
+      nivel: p.nivel, comMaterialProprio: total, comRelevo: comNormal };
+  }
+
+  /** só para diagnóstico: o grupo de tiles do mapa de base */
+  diagnosticoDaBaseGrupo() { return this.mapaBase?.grupoDeTiles ?? null; }
+
+  /**
+   * O CHÃO E A VELOCIDADE DA APROXIMAÇÃO.
+   *
+   * Duas correções de 23/09/2026, e as duas vêm do mesmo relato: "a
+   * aproximação deveria ser mais lenta perto do chão, e não deixar ir para
+   * debaixo da camada da Terra".
+   *
+   * 1. O CHÃO. `minDistance` do globe.gl para logo acima da esfera. Com a
+   *    malha 3D levantada, porém, o teto do dado está ACIMA disso: a câmera
+   *    entrava por baixo da casca e via o avesso da superfície de análise.
+   *    Agora o piso acompanha o teto da malha, com uma folga.
+   *
+   * 2. A VELOCIDADE. O globe.gl já reduz o passo da roda com a altitude, mas
+   *    linearmente: medido, de 0,30 a 3.500 km ele ainda dava 0,036 a 33 km --
+   *    e a essa altura cada passo é um salto grande em relação ao que se vê.
+   *    A curva aqui é quadrática na altitude, com piso: perto do chão o
+   *    movimento vira ajuste fino, longe continua ágil.
+   */
+  private ajustarCamera(altitude: number) {
+    const ctl = this.g?.controls?.();
+    if (!ctl) return;
+    const raio = this.g.getGlobeRadius();
+    // O piso SEM malha é o do globe.gl: logo acima da superfície (~3,5 km), e
+    // é ele que permite chegar perto o bastante para a base de 10 m valer a
+    // pena. Subir esse piso "por segurança" tiraria o zoom que acabamos de
+    // ganhar -- medido: 0,4% do raio já são 25 km de altitude mínima.
+    //
+    // A FRACAO E FIXA (o near deixou de ser constante em 23/09, ver
+    // planoDeCorte), e desde 27/09 sai de globo/cascas.ts: ~1 km, com TODAS
+    // as cascas das camadas abaixo dele -- antes o chão era 3,5 km e vento,
+    // imagem, fronteiras e marcadores ficavam ACIMA da câmera perto do chão.
+    // O PISO MUDOU DE DONO em 14/10/2026: quem escreve `minDistance` agora é
+    // `tickCamera`, porque esse limite é medido a partir do ALVO e o alvo
+    // deixou de ser a origem. O número é o mesmo -- `pisoAbsoluto` usa o
+    // CHAO_DA_CAMERA das cascas.
+
+    // A VELOCIDADE DA RODA.
+    //
+    // A do globe.gl foi MEDIDA antes de ser trocada: 0,296 a 0,35 raio, 0,122 a
+    // 0,06 e 0,036 a 0,005 -- ou seja, ~0,5·raiz(altitude). Ela já afina perto
+    // do chão, mas devagar demais para o que a base de 10 m agora mostra: a
+    // 33 km de altura cada passo ainda saltava.
+    //
+    // Expoente 0,75 em vez de 0,5: longe fica praticamente igual (0,23 contra
+    // 0,30 a 0,35 raio), e perto vira ajuste fino (0,009 contra 0,036 a
+    // 0,005 raio -- quatro vezes mais lento). Uma primeira tentativa com curva
+    // quadrática ficou lenta no MEIO do caminho, que é onde ninguém pediu.
+    const a = Math.max(1e-4, altitude);
+    ctl.zoomSpeed = Math.min(0.5, Math.max(0.008, 0.5 * Math.pow(a, 0.75)));
+
+    this.ajustarProfundidade(altitude, raio, this.malha?.raioDoTeto ?? raio);
+  }
+
+  /**
+   * OS PLANOS DE CORTE, que piscavam o planeta inteiro.
+   *
+   * O globe.gl deixa near em 0,05 e far em 125.000 para sempre -- razao de
+   * 2,5 milhoes num buffer de 24 bits. Na vista de abertura (1,6 raio) o menor
+   * degrau que ele distingue e 0,031, e o tile do mapa de base flutua 0,021
+   * acima da esfera: o buffer nao os separa, e qual dos dois ganha cada pixel
+   * muda a cada movimento. Era essa a cintilacao.
+   *
+   * Nada deixa de ser desenhado aqui -- o far continua alcancando o fundo da
+   * cena. O que muda e ONDE a precisao e gasta. Medido depois: folga de 1033x
+   * na vista de abertura e 427x a 4 raios, contra 0,68x e 0,11x antes. Ver
+   * src/globo/profundidade.ts e test/profundidade.mjs.
+   */
+  private ajustarProfundidade(altitude: number, raio: number, tetoDaMalha: number) {
+    const cam = this.g?.camera?.();
+    if (!cam) return;
+    // A coisa mais PROXIMA que a camera pode ver: a casca da atmosfera, ou o
+    // teto da malha 3D quando ela esta levantada.
+    const teto = Math.max(raio * (1 + ALTURA_DA_ATMOSFERA), tetoDaMalha);
+    const { near, far } = planoDeCorte(raio * (1 + altitude), raio, teto, raio * CASCA.marcadores);
+    if (cam.near === near && cam.far === far) return;
+    cam.near = near; cam.far = far;
+    cam.updateProjectionMatrix();
+  }
+
+  private criarMapaBase() {
+    if (!this.g || !this.terra || this.mapaBase) return;
+    const terra = this.terra;
+    this.mapaBase = new PiramideGlobo(this.g.scene(), {
+      raio: this.g.getGlobeRadius(),
+      // Derivado do orçamento de texeis da base, e não escolhido: ver
+      // BASE_TETO_VIVOS em src/mapaBase.ts. Com 160 fixo, uma vista nítida
+      // pediria mais tiles do que a pirâmide pode manter vivos, e ela
+      // despejaria tile que acabou de pedir.
+      tetoVivos: BASE_TETO_VIVOS,
+      // A mesma fonte do mapa plano: ver src/mapaBase.ts.
+      urlDoTile: urlDaBase,
+      fonte: BASE_FONTE,
+      ordem: ordemDoMapaBase,
+      // A casca mais baixa: a base é o chão. Ver globo/cascas.ts.
+      elevacao: elevacaoDaBase,
+      material: (t, tex) => {
+        const mat = materialDoTileDeBase(terra, tex,
+          { oeste: t.oeste, sul: t.sul, largura: t.leste - t.oeste, altura: t.norte - t.sul });
+        // A NORMAL CHEGA DEPOIS, e o tile já desenha sem ela: o relevo é
+        // melhoria, não pré-requisito. Se falhar, o tile fica sem sombra
+        // própria em vez de não aparecer.
+        // SÓ DO NÍVEL 6 PARA BAIXO (tiles de ~2,8° ou menores). Acima disso o
+        // tile cobre um continente, a normal sai de um terreno reamostrado
+        // grosso, e o gradiente da textura global já resolve -- não paga o
+        // custo de calcular.
+        if (t.z >= NIVEL_MINIMO_DA_NORMAL)
+        pedirNormal(t, () => !this.disposed && !!this.mapaBase?.temTile(t.chave), (nm) => {
+          mat.uniforms.uNormalTile.value = nm;
+          mat.uniforms.uTemNormalTile.value = 1;
+          // A pirâmide descarta isto junto com o material (ver descartar).
+          mat.userData.texturaExtra = nm;
+          this.wake();
+        });
+        return mat;
+      },
+    });
+  }
+
   private atualizarPiramide(force = false) {
     if (!this.g || this.disposed || !this.piramide) return;
     // SEM GUARDA DE CAMADA AQUI, e isso mudou.
@@ -1274,18 +1899,102 @@ export class GlobeEngine {
     const cam = this.g.camera?.();
     if (!pov || !cam) return;
 
+    // O CENTRO DA CALOTA É PARA ONDE SE OLHA, e não onde se está.
+    //
+    // Enquanto o alvo era a origem, os dois coincidiam -- o ponto na vertical
+    // da câmera. Com o alvo no chão a câmera se inclina, e pedir os tiles de
+    // baixo dela deixaria a FRENTE da vista sem imagem, que é justamente para
+    // onde se está olhando. Ver geoDoAlvo em src/globo/camera.ts.
+    const ctl = this.g.controls?.();
+    const olhar = ctl ? geoDoAlvo(ctl.target, cam.position) : { lat: pov.lat ?? 0, lng: pov.lng ?? 0 };
     const vista = calotaVisivel(
-      pov.lat ?? 0, pov.lng ?? 0, pov.altitude ?? 2,
+      olhar.lat, olhar.lng, pov.altitude ?? 2,
       cam.fov ?? 50, cam.aspect ?? 16 / 9,
     );
     const rnd = this.g.renderer?.();
     const larguraPx = rnd?.domElement?.clientWidth || window.innerWidth;
     const dpr = rnd?.getPixelRatio?.() ?? 1;
+    this.ultimaVista = { larguraGraus: vista.larguraGraus, larguraPx, dpr, aspecto: cam.aspect ?? 16 / 9 };
     this.piramide.atualizar(vista, larguraPx, dpr);
+    this.piramideCampo?.atualizar(vista, larguraPx, dpr);
+    this.mapaBase?.atualizar(vista, larguraPx, dpr);
     // As fronteiras usam a MESMA janela e o MESMO plano de tiles da imagem.
     // Duas pirâmides desalinhadas pediriam níveis diferentes para a mesma
     // vista, e a linha ficaria mais grossa ou mais fina que o mapa embaixo.
     this.fronteiras?.atualizar(vista, larguraPx, dpr);
+    this.estradas?.atualizar(vista, larguraPx, dpr);
+    if (this.areasOn) this.areas?.atualizar(vista, larguraPx, dpr);
+
+    this.larguraDaVista = vista.larguraGraus;
+    // Os marcadores são da VISTA: mudou a câmera, muda o conjunto.
+    this.publicarMarcadores();
+    this.aplicarOpacidadeVento();
+    this.atualizarJanelaDoVento(vista);
+    this.atualizarNitidezDasLuzes(vista.larguraGraus, larguraPx);
+  }
+
+  /**
+   * As luzes de cidade recuam quando a textura delas acaba.
+   *
+   * Os uniformes sao OS MESMOS OBJETOS dos tiles do mapa de base (ver
+   * materialDoTileDeBase), entao escrever aqui move a esfera e os tiles de
+   * uma vez -- que e o que se quer: o borrao aparecia justamente sobre eles.
+   */
+  private atualizarNitidezDasLuzes(larguraGraus: number, larguraPx: number) {
+    if (!this.terra) return;
+    const px = texelDaNoiteEmPixels(larguraGraus, larguraPx);
+    this.terra.uniforms.uNitidezLuzes.value = fatorDeLuzes(px);
+    this.terra.uniforms.uNitidezHalo.value = fatorDeLuzes(px, TEXELS_DO_HALO);
+  }
+
+  /**
+   * A JANELA DE SIMULACAO SEGUE A VISTA -- ou some, quando nao serve.
+   *
+   * Reescrito em 23/09/2026. A versao anterior usava `mudouBastante`, herdado
+   * do mapa plano, e o resultado foi metade do planeta sem vento: numa esfera,
+   * girar alguns graus muda QUAL metade se ve muito mais do que muda os numeros
+   * da janela, e dava para girar 59 graus antes de ela se mexer.
+   *
+   * As duas regras agora estao em `globo/janelaVento.ts`, testadas sem GPU: a
+   * janela so existe enquanto o rastro do mundo inteiro estiver esticado, e
+   * enquanto existe tem que CONTER a calota visivel. Devolver a mesma
+   * referencia e o sinal de "nao troque" -- e nao trocar e o que preserva o
+   * rastro acumulado.
+   */
+  private atualizarJanelaDoVento(vista: JanelaVista) {
+    const rnd = this.g?.renderer?.();
+    const cam = this.g?.camera?.();
+    const nova = janelaDeSimulacao(vista, {
+      larguraGraus: vista.larguraGraus,
+      altitude: this.g?.pointOfView?.()?.altitude ?? 2,
+      fovGraus: cam?.fov ?? 50,
+      alturaPx: rnd?.domElement?.clientHeight || window.innerHeight,
+      dpr: rnd?.getPixelRatio?.() ?? 1,
+      trailW: TIERS[this.perf.tier].trail,
+      posicaoEmFloat: this.windGPU?.posicaoEmFloat ?? true,
+      permitirJanela: JANELA_NO_GLOBO,
+    }, this.janelaVento);
+    if (nova === this.janelaVento) return;
+    this.janelaVento = nova;
+
+    for (const par of [
+      [this.windGPU, this.windMat] as const,
+      [this.currentGPU, this.currentMat] as const,
+    ]) {
+      const [gpu, mat] = par;
+      if (!gpu) continue;
+      gpu.setJanela(nova.x, nova.y, nova.w, nova.h);
+      // O PONTO VOLTA AO PADRAO quando a janela e o mundo inteiro.
+      //
+      // 1 e o valor de fabrica do uniform (uPonto em windGPU), e era o que
+      // valia no globo antes de a janela existir -- nao um numero escolhido
+      // aqui. Com janela, um texel do rastro ja vale perto de um pixel de
+      // tela, e o ponto fica do tamanho de uma particula: tambem 1. Os dois
+      // casos coincidem hoje; a linha fica para que a diferenca, se um dia
+      // existir, tenha onde morar.
+      gpu.escalaPonto = 1;
+      if (mat) (mat.uniforms.uJanela.value as THREE.Vector4).set(nova.x, nova.y, nova.w, nova.h);
+    }
   }
 
   private tickImagery(dt: number) {
@@ -1338,7 +2047,7 @@ export class GlobeEngine {
     }
     if (!data?.contours?.length || !this.g || !this.isobarsOn) { this.wake(); return; }
 
-    const R0 = this.g.getGlobeRadius() * 1.014;   // acima da imagem, abaixo do vento
+    const R0 = this.g.getGlobeRadius() * CASCA.isobaras;   // ver globo/cascas.ts
     const Rbase = this.g.getGlobeRadius();
     const pos: number[] = [];
     const col: number[] = [];
@@ -1425,6 +2134,7 @@ export class GlobeEngine {
         uniforms: {
           uMap: { value: this.windGPU.texture },
           uOpacity: { value: 0.85 },
+          uJanela: { value: new THREE.Vector4(0, 0, 1, 1) },
         },
         vertexShader: IMG_VERT,
         fragmentShader: WIND_FRAG,
@@ -1432,7 +2142,7 @@ export class GlobeEngine {
         depthWrite: false,
         depthTest: false,
       });
-      const geo = new THREE.SphereGeometry(this.g.getGlobeRadius() * 1.002, 128, 64);
+      const geo = new THREE.SphereGeometry(this.g.getGlobeRadius() * CASCA.vento, 128, 64);
       this.windMesh = new THREE.Mesh(geo, this.windMat);
       this.windMesh.renderOrder = ORDEM.VENTO;
       this.g.scene().add(this.windMesh);
@@ -1483,6 +2193,7 @@ export class GlobeEngine {
       uniforms: {
         uMap: { value: this.currentGPU.texture },
         uOpacity: { value: 0.7 },
+        uJanela: { value: new THREE.Vector4(0, 0, 1, 1) },
       },
       vertexShader: IMG_VERT,
       fragmentShader: WIND_FRAG,
@@ -1490,7 +2201,7 @@ export class GlobeEngine {
       depthWrite: false,
       depthTest: false,
     });
-    const geo = new THREE.SphereGeometry(this.g.getGlobeRadius() * 1.0012, 128, 64);
+    const geo = new THREE.SphereGeometry(this.g.getGlobeRadius() * CASCA.correntes, 128, 64);
     this.currentMesh = new THREE.Mesh(geo, this.currentMat);
     this.currentMesh.renderOrder = ORDEM.CORRENTES;
     this.currentMesh.visible = false;
@@ -1519,7 +2230,12 @@ export class GlobeEngine {
     // malha, e desligá-lo de vez faria a camada "sumir" ao levantar o relevo —
     // que é indistinguível de um defeito para quem acabou de ligar as duas.
     const analise = this.modoAnalise ? 0.18 : 1;
-    this.windMat.uniforms.uOpacity.value = this.opacidadeVento * fator * analise;
+    // E o zoom manda no resto: abaixo de ~2 graus de vista o GFS nao tem mais
+    // estrutura para mostrar, e o rastro passa a desenhar interpolacao por
+    // cima da imagem de 10 m. Ver fatorDeResolucao em src/globo/vento.ts.
+    const resolucao = fatorDeResolucao(this.larguraDaVista, this.windGrid?.nx ?? 0);
+    this.windMat.uniforms.uOpacity.value =
+      this.opacidadeVento * fator * analise * resolucao;
   }
 
   /**
@@ -1533,9 +2249,191 @@ export class GlobeEngine {
     if (!this.voo || !this.g) return;
     const q = this.voo.passo(agora);
     if (!q) { this.voo = null; return; }
+    this.alvoAncorado = null;   // a entrada translada a câmera
     this.g.pointOfView(q);
     this.aplicarOpacidadeVento();
     if (!this.voo.ativo) { this.voo = null; this.aplicarOpacidadeVento(); }
+  }
+
+  /** Um passo do zoom da roda: persegue o alvo no log da altitude. */
+  private tickZoom(dt: number) {
+    const z = this.zoomRoda;
+    if (!z || !this.g) return;
+    const pov = this.g.pointOfView();
+    const nova = passoDoZoom(pov.altitude, z.alvo, dt || 1 / 60);
+    if (nova == null) { this.zoomRoda = null; return; }
+    let { lat, lng } = pov;
+    if (z.cursor) ({ lat, lng } = puxarParaOCursor(lat, lng, z.cursor.lat, z.cursor.lng, nova / pov.altitude));
+    // A câmera transladou: a âncora deixa de valer e é refeita no próximo quadro.
+    this.alvoAncorado = null;
+    this.g.pointOfView({ lat, lng, altitude: nova });
+    // pointOfView não dispara o 'change' dos controles: a pirâmide, as
+    // fronteiras e o piso do chão precisam saber da câmera nova.
+    this.scheduleLOD();
+  }
+
+  /** O raio relativo da imagem de base no nível que está na tela. */
+  private eBaseAtual(): number {
+    const z = this.mapaBase?.nivel ?? -1;
+    return z >= 0 ? elevacaoDaBase(z) : 1;
+  }
+
+  /**
+   * Devolve o alvo da órbita à âncora e a velocidade de giro ao valor local.
+   *
+   * Chamado no 'change' dos controles, logo depois do ouvinte do globe.gl --
+   * que zera o alvo e põe rotateSpeed = altitude x 0,3. Para girar o planeta
+   * pelo centro aquilo é o certo; para girar em volta de um lugar a 30 km de
+   * altitude, 0,0015 é giro nenhum (globo/arrastoDoChao.ts).
+   */
+  private restaurarAlvo() {
+    const cam = this.g?.camera?.(), ctl = this.g?.controls?.();
+    if (!cam || !ctl) return;
+    if (this.modoLocal) ctl.rotateSpeed = ROTACAO_LOCAL;
+    if (!this.alvoAncorado) return;
+    const raio = this.g.getGlobeRadius();
+    const altitude = Math.max(1e-4, cam.position.length() / raio - 1);
+    const alvo = alvoDaOrbita(this.alvoAncorado, raio, altitude);
+    ctl.target.set(alvo.x, alvo.y, alvo.z);
+  }
+
+  /** O ponto da esfera do planeta sob a posição de tela, em coordenadas da cena. */
+  private pontoDoChaoNaTela(el: HTMLElement, cx: number, cy: number): THREE.Vector3 | null {
+    const cam = this.g?.camera?.();
+    if (!cam) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const raio = new THREE.Raycaster();
+    raio.setFromCamera(new THREE.Vector2(((cx - r.left) / r.width) * 2 - 1, -(((cy - r.top) / r.height) * 2 - 1)), cam);
+    const p = intersecaoComEsfera(raio.ray.origin, raio.ray.direction, this.g.getGlobeRadius());
+    return p ? new THREE.Vector3(p.x, p.y, p.z) : null;
+  }
+
+  /**
+   * Gira a câmera E a âncora em torno do centro da Terra. Altitude, rumo e
+   * inclinação ficam; o lugar muda. Ver globo/arrastoDoChao.ts.
+   */
+  private girarCamera(q: [number, number, number, number]) {
+    const cam = this.g?.camera?.(), ctl = this.g?.controls?.();
+    if (!cam || !ctl) return;
+    const raio = this.g.getGlobeRadius();
+    const ancora: THREE.Vector3 = this.alvoAncorado
+      ?? (cam.position.clone() as THREE.Vector3).multiplyScalar(raio / (cam.position.length() || 1));
+    const Q = new THREE.Quaternion(q[0], q[1], q[2], q[3]);
+    cam.position.applyQuaternion(Q);
+    cam.quaternion.premultiply(Q);
+    this.alvoAncorado = ancora.applyQuaternion(Q);
+    this.restaurarAlvo();
+    // O update sincroniza os controles com a câmera nova e dispara o 'change'
+    // -- é ele que avisa a pirâmide, as fronteiras e os rótulos.
+    ctl.update();
+    this.wake();
+  }
+
+  private soltarChao(comInercia: boolean) {
+    const a = this.arrastoChao;
+    if (!a) return;
+    this.arrastoChao = null;
+    this.interacting = false;
+    const cam = this.g?.camera?.();
+    if (comInercia && a.eixo && a.w > 0 && cam) {
+      // Teto do arremesso: três vezes a altitude por segundo, em radianos --
+      // da ordem de duas larguras de tela por segundo, qualquer que seja o
+      // zoom. Sem teto, um evento atrasado do mouse jogava a vista longe.
+      const altitude = cam.position.length() / this.g.getGlobeRadius() - 1;
+      const w = Math.min(a.w, 3 * Math.max(1e-4, altitude));
+      this.inerciaChao = { eixo: a.eixo, w, w0: w };
+    }
+    this.wake();
+  }
+
+  /** A inércia do arrasto do chão: o giro continua e decai em TAU_INERCIA_S. */
+  private tickChao(dt: number) {
+    const i = this.inerciaChao;
+    if (!i || !(dt > 0)) return;
+    this.girarCamera(deEixoEAngulo(i.eixo, i.w * dt));
+    i.w *= Math.exp(-dt / TAU_INERCIA_S);
+    if (i.w < i.w0 * 0.02) this.inerciaChao = null;
+  }
+
+  /**
+   * O ALVO DA ÓRBITA E A TRAVA DO CHÃO, um passo por quadro.
+   *
+   * Duas correções do pedido de 14/10/2026, e a ordem entre elas importa: o
+   * alvo é decidido ANTES, a trava é aplicada DEPOIS que os controles já
+   * mexeram na câmera. Invertido, a trava corrigiria uma posição que o
+   * OrbitControls ia sobrescrever no mesmo quadro.
+   *
+   * Ver src/globo/camera.ts e test/camera.mjs.
+   */
+  private tickCamera() {
+    const cam = this.g?.camera?.(), ctl = this.g?.controls?.();
+    if (!cam || !ctl) return;
+    const raio = this.g.getGlobeRadius();
+    const altitude = Math.max(1e-4, cam.position.length() / raio - 1);
+    const teto = this.malha?.raioDoTeto ?? raio;
+    const piso = pisoAbsoluto(raio, teto);
+
+    // 0. A DIVISÃO DE GESTOS (globo/arrastoDoChao.ts). Os controles só leem
+    //    os botões no pointerdown, então trocar aqui nunca corta um gesto.
+    //    PAN com o pan desligado = o esquerdo não faz nada nos controles, e
+    //    Ctrl/Shift + esquerdo vira giro (é a regra do próprio OrbitControls).
+    const local = altitude < ALTITUDE_DO_ARRASTO_NO_CHAO;
+    if (local !== this.modoLocal) {
+      this.modoLocal = local;
+      ctl.mouseButtons.LEFT = local ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+      ctl.mouseButtons.RIGHT = local ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+      ctl.touches.ONE = local ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
+      ctl.touches.TWO = local ? THREE.TOUCH.DOLLY_ROTATE : THREE.TOUCH.DOLLY_PAN;
+      if (!local) this.soltarChao(false);
+    }
+    if (performance.now() < this.reancorarAte) this.alvoAncorado = null;
+
+    // AS CASCAS DESCEM COM A CÂMERA (globo/cascas.ts): perto do chão, linhas,
+    // áreas e marcadores encostam na imagem de base em vez de flutuar a
+    // centenas de metros dela. Os métodos não fazem nada se nada mudou.
+    const eBase = this.eBaseAtual();
+    const k = fatorDeCasca(altitude);
+    this.fronteiras?.comprimir(eBase, k);
+    this.estradas?.comprimir(eBase, k);
+    this.areas?.comprimir(eBase, k);
+    this.marcadores?.comprimir(eBase, k);
+    this.piramide?.comprimir(eBase, k);
+    this.piramideCampo?.comprimir(eBase, k);
+
+    // 1. O ALVO É ANCORADO NUM LUGAR, e não recalculado a partir da câmera.
+    //
+    // A primeira versão refazia o alvo todo quadro a partir da vertical da
+    // câmera. Parecia certo e tornava a inclinação IMPOSSÍVEL: ao inclinar, a
+    // câmera sai da vertical do alvo, o quadro seguinte reancora embaixo dela
+    // e desfaz a inclinação. Medido: 0,0° de inclinação depois de um arrasto
+    // de 420 px. O alvo tem que ser um lugar, não uma função da câmera.
+    //
+    // A âncora é refeita quando a câmera TRANSLADA (voo, roda, `focar`), e
+    // esses caminhos a limpam. Girar em torno dela não a mexe.
+    // A anotação é necessária: `cam` vem do globe.gl sem tipos, então o valor
+    // da direita é `any` e o TypeScript não estreita a união sozinho.
+    const ancora: THREE.Vector3 = this.alvoAncorado
+      ?? (cam.position.clone() as THREE.Vector3).multiplyScalar(raio / (cam.position.length() || 1));
+    this.alvoAncorado = ancora;
+    const alvo = alvoDaOrbita(ancora, raio, altitude);
+    ctl.target.set(alvo.x, alvo.y, alvo.z);
+
+    // 2. E os limites de dolly acompanham, porque eles são medidos a partir do
+    //    ALVO e não do centro. Ver limitesDeDolly: esquecer isso empurrava a
+    //    câmera para 2 raios assim que o alvo descia.
+    const rAlvo = Math.hypot(alvo.x, alvo.y, alvo.z);
+    const lim = limitesDeDolly(rAlvo, piso, raio * 101);
+    ctl.minDistance = lim.min; ctl.maxDistance = lim.max;
+
+    // 3. E a câmera não entra no planeta, seja qual for o alvo ou a inclinação.
+    const { posicao, corrigiu } = empurrarParaFora(cam.position, raio, teto);
+    if (corrigiu) {
+      cam.position.set(posicao.x, posicao.y, posicao.z);
+      // O OrbitControls guarda a esfera de órbita em estado interno; sem o
+      // update ele devolve a câmera para dentro no quadro seguinte.
+      ctl.update?.();
+    }
   }
 
   /** Cancela a abertura onde ela estiver. Idempotente. */
@@ -1677,6 +2575,13 @@ export class GlobeEngine {
     this.refreshPointsAndRings();
   }
 
+  /** Ciclones tropicais ativos (NHC). Ver src/marcadores/glifos.ts. */
+  setCiclones(list: unknown[]) {
+    this.rawCiclones = (list as any[]) || [];
+    this.refreshPointsAndRings();
+    this.wake();
+  }
+
   setQuakes(list: Quake[]) {
     this.rawQuakes = list || [];
     this.refreshPointsAndRings();
@@ -1687,198 +2592,90 @@ export class GlobeEngine {
     this.refreshPointsAndRings();
   }
 
+  /**
+   * OS MARCADORES DE OCORRÊNCIA.
+   *
+   * A regra de cor e tamanho vem de `src/marcadores/glifos.ts` -- a MESMA do
+   * mapa plano e da legenda da régua. Antes ela estava escrita aqui, em outro
+   * dialeto, e o mesmo sismo tinha cores diferentes nos dois modos.
+   *
+   * Os pontos do globe.gl ficaram só com o marcador de clique: ele não é
+   * ocorrência, é um gesto do usuário, e o anel pulsante dele já servia.
+   */
+  /**
+   * O conjunto de marcadores DESTA vista: agrupa e depois desentulha.
+   *
+   * Chamada de dois lugares -- quando o dado muda (refreshPointsAndRings) e
+   * quando a câmera muda (atualizarPiramide) --, porque as duas coisas mudam
+   * o que deve aparecer. O dado bruto nunca é jogado fora: a sonda, o painel
+   * e a régua continuam lendo a lista inteira.
+   */
+  private publicarMarcadores() {
+    if (!this.marcadores) return;
+    const cam = this.g?.camera?.();
+    const ctl = this.g?.controls?.();
+    const pov = this.g?.pointOfView?.();
+    if (!cam || !pov) { this.marcadores.definir(this.marcasBrutas, (a, b) => this.alturaRelevoEm(a, b)); return; }
+    const olhar = ctl ? geoDoAlvo(ctl.target, cam.position) : { lat: pov.lat ?? 0, lng: pov.lng ?? 0 };
+    const vista = calotaVisivel(olhar.lat, olhar.lng, pov.altitude ?? 2, cam.fov ?? 50, cam.aspect ?? 16 / 9);
+    const larguraPx = this.g?.renderer?.()?.domElement?.clientWidth || window.innerWidth;
+    const lista = marcadoresDaVista(this.marcasBrutas, olhar, vista.larguraGraus, larguraPx);
+    this.marcadores.definir(lista, (lat, lng) => this.alturaRelevoEm(lat, lng));
+  }
+
   private refreshPointsAndRings() {
     if (!this.g) return;
-    const rings: RingDatum[] = this.rawQuakes.map((q) => {
-      const k = Math.max(0, Math.min(1, (q.mag - 4) / 4));
-      return {
-        lat: q.lat, lng: q.lng,
-        alt: this.alturaRelevoEm(q.lat, q.lng),
-        maxR: 1.5 + k * 7,
-        speed: 0.8 + k * 3,
-        period: 2600 - k * 1400,
-        strength: 0.45 + k * 0.55,
-      };
-    });
 
-    const points = this.rawQuakes.map((q) => {
-      const k = Math.max(0, Math.min(1, (q.mag - 4) / 4));
-      return {
-        lat: q.lat, lng: q.lng,
-        color: k > 0.5 ? "#ef4444" : "#f97316",
-        alt: 0.008 + k * 0.02 + this.alturaRelevoEm(q.lat, q.lng),
-        radius: 0.14 + k * 0.22,
-        label: `M ${q.mag.toFixed(1)} — ${q.place ?? ""}`,
-      };
-    });
-
-    // ---- estações de qualidade do ar OpenAQ — 5-TIER AREA HALOS ---------------
-    // 5 tiers: light green (bom), green-yellow (moderado), amber (insalubre sensíveis),
-    //          red (insalubre), dark-red (muito insalubre/perigoso)
-    for (const s of this.rawOpenAQ) {
-      const aqi = s.aqi ?? 0;
-      // 5-level color ramp matching EPA AQI breakpoints
-      let coreColor: string, haloColor: string, tierName: string;
-      if (aqi <= 50) {
-        coreColor = "#4ade80"; haloColor = "#86efac"; tierName = "BOM";           // light green
-      } else if (aqi <= 100) {
-        coreColor = "#a3e635"; haloColor = "#d9f99d"; tierName = "MODERADO";      // green-yellow
-      } else if (aqi <= 150) {
-        coreColor = "#fbbf24"; haloColor = "#fde68a"; tierName = "SENSÍVEIS";     // amber
-      } else if (aqi <= 200) {
-        coreColor = "#f43f5e"; haloColor = "#fda4af"; tierName = "INSALUBRE";     // red
-      } else {
-        coreColor = "#991b1b"; haloColor = "#fca5a5"; tierName = "PERIGOSO";      // dark red
-      }
-
-      // Tier-based sizing: worse air = larger presence
-      const severity = Math.min(1, aqi / 250);
-      const coreRadius = 0.15 + severity * 0.25;       // 0.15 → 0.40
-      const haloRadius = 0.35 + severity * 0.45;       // 0.35 → 0.80
-
-      // Outer halo (large, translucent area showing pollution zone)
-      points.push({
-        lat: s.lat, lng: s.lng,
-        color: haloColor,
-        alt: 0.006 + this.alturaRelevoEm(s.lat, s.lng),
-        radius: haloRadius,
-        label: "",
-      });
-
-      // Mid ring (medium, showing tier color)
-      points.push({
-        lat: s.lat, lng: s.lng,
-        color: coreColor,
-        alt: 0.009 + this.alturaRelevoEm(s.lat, s.lng),
-        radius: coreRadius,
-        label: `🌫 ${s.name} — AQI ${aqi} (${tierName}) | PM2.5: ${s.pm25 ?? "?"} µg/m³`,
-      });
-
-      // Center dot (bright, small)
-      points.push({
-        lat: s.lat, lng: s.lng,
-        color: "#ffffff",
-        alt: 0.013 + this.alturaRelevoEm(s.lat, s.lng),
-        radius: 0.08,
-        label: "",
-      });
-
-      // Pulsing ring — speed and size proportional to severity
-      rings.push({
-        lat: s.lat, lng: s.lng,
-        alt: this.alturaRelevoEm(s.lat, s.lng),
-        maxR: 1.5 + severity * 4.5,           // bigger pulse for worse air
-        speed: 1.2 + severity * 3.0,           // faster pulse for worse air
-        period: 2800 - severity * 1600,         // shorter period = more urgent
-        strength: 0.35 + severity * 0.55,
-      });
+    const marcas: Marcador[] = [];
+    for (const q of this.rawQuakes) marcas.push(marcadorDeSismo(q));
+    for (const e of this.rawOpenAQ) {
+      if (!Number.isFinite(e?.lat) || !Number.isFinite(e?.lng)) continue;
+      marcas.push(marcadorDeAr({ lat: e.lat, lng: e.lng, aqi: e.aqi ?? 0, nome: e.name ?? e.location ?? null }));
     }
-
-    // ---- hospitais OSM -------------------------------------------------------
+    for (const c of this.rawCiclones) {
+      if (!Number.isFinite(c?.lat) || !Number.isFinite(c?.lng)) continue;
+      marcas.push(marcadorDeCiclone({ lat: c.lat, lng: c.lng, ventoNos: c.ventoNos ?? 0, nome: c.nome ?? null }));
+    }
+    // O corte por hemisfério continua sendo do FOGO: são milhares de focos, e
+    // metade deles está atrás do planeta. Ver `selectFires`.
+    for (const f of this.rawFires) marcas.push(marcadorDeFoco(f));
+    for (const st of this.rawEstacoes) {
+      if (!Number.isFinite(st?.lat) || !Number.isFinite(st?.lng)) continue;
+      marcas.push(marcadorDeEstacao({ lat: st.lat, lng: st.lng, nome: st.nome ?? st.name ?? null }));
+    }
     for (const h of this.rawHospitals) {
-      const color = h.emergency ? "#22d3ee" : "#60a5fa"; // cyan for emergency, blue for regular
-      const bedStr = h.beds ? ` · ${h.beds} leitos` : "";
-      points.push({
-        lat: h.lat, lng: h.lng,
-        color,
-        alt: 0.010 + this.alturaRelevoEm(h.lat, h.lng),
-        radius: 0.20,
-        label: `🏥 ${h.name}${bedStr}${h.emergency ? " · EMERGÊNCIA" : ""}`,
-      });
+      if (!Number.isFinite(h?.lat) || !Number.isFinite(h?.lng)) continue;
+      marcas.push(marcadorDeHospital({ lat: h.lat, lng: h.lng, nome: h.nome ?? h.name ?? null }));
     }
-
-    // ---- estações do INMET --------------------------------------------------
+    // A LISTA BRUTA FICA GUARDADA; quem vai para a tela é a da VISTA.
     //
-    // PONTO PEQUENO E DE UMA COR SÓ, de propósito.
-    //
-    // Toda outra camada de ponto deste globo codifica uma GRANDEZA na cor e no
-    // tamanho: magnitude do sismo, AQI da estação de ar, potência radiativa do
-    // foco. Aqui não há grandeza nenhuma — uma estação é um LUGAR onde se mede,
-    // e nada mais. Pintar por altitude ou por anos de série inventaria uma
-    // leitura onde só existe posição, e o olho passaria a procurar padrão numa
-    // escala que não significa nada.
-    //
-    // O que varia é só a opacidade, com os anos de série, porque isso é
-    // procedência e não medida: uma estação de 2023 sabe menos sobre o passado
-    // do que uma de 2010, e é honesto que ela apareça mais discreta.
-    for (const e of this.rawEstacoes) {
-      const anos = Number(e.anos_com_dado) || 0;
-      const maturidade = Math.max(0.35, Math.min(1, anos / 15));
-      const alt = Number(e.altitude_m);
-      points.push({
-        lat: e.lat, lng: e.lng,
-        color: `rgba(226,232,240,${(0.45 + 0.5 * maturidade).toFixed(2)})`,
-        alt: 0.006 + this.alturaRelevoEm(e.lat, e.lng),
-        radius: 0.09,
-        label: `${e.estacao_id} · ${e.nome ?? ""} (${e.uf ?? ""})`
-          + (Number.isFinite(alt) ? ` · ${Math.round(alt)} m` : "")
-          + (anos ? ` · ${anos} ano${anos > 1 ? "s" : ""} de série` : "")
-          // Ilha oceânica e base antártica aparecem longe de tudo. Sem dizer
-          // isso no rótulo, um ponto solitário no Atlântico Sul parece defeito
-          // de coordenada — e a primeira reação certa seria desconfiar dele.
-          + (e.fora_do_continente ? " · fora do Brasil continental" : ""),
-      });
-    }
+    // Medido em 14/10/2026: esta função entregava a lista inteira ao desenho,
+    // sempre -- 6.308 sismos no globo afastado, empilhados num borrão. Era a
+    // única camada do app sem recálculo por zoom (rótulos, focos, tiles e
+    // vento já tinham). Ver src/marcadores/agrupamento.ts.
+    this.marcasBrutas = marcas;
+    this.publicarMarcadores();
 
-    // ---- focos de calor -----------------------------------------------------
-    let aneis = 0;
-    for (const f of this.rawFires) {
-      const k = FIRE.norm(f.frp);                                  // 0..1
-      const cor = emberColor(k);
-
-      points.push({
-        lat: f.lat, lng: f.lng,
-        color: rgbCss(cor),
-        // Altitude proporcional: o foco intenso "sai" da esfera e ganha
-        // silhueta contra o limbo, que e o que o faz ser notado de longe.
-        alt: 0.006 + k * 0.014 + this.alturaRelevoEm(f.lat, f.lng),
-        radius: 0.05 + k * 0.22,
-        label: fireLabel(f),
-      });
-
-      // ---- anel pulsante -------------------------------------------------
-      if (aneis < FIRE.maxRings && f.frp >= FIRE.ringMinFrp) {
-        aneis++;
-        rings.push({
-          lat: f.lat, lng: f.lng,
-          alt: this.alturaRelevoEm(f.lat, f.lng),
-          maxR: 1.2 + k * 5.5,
-          speed: 3.4 - k * 2.1,
-          period: 900 + k * 2600,
-          strength: 0.35 + k * 0.5,
-          rgb: `${cor[0]},${cor[1]},${cor[2]}`,
-        });
-      }
-    }
-
+    // ---- o marcador de clique, que não é ocorrência --------------------------
+    const rings: RingDatum[] = [];
+    const points: Array<{ lat: number; lng: number; color: string; alt: number; radius: number; label: string }> = [];
     if (this.clickTarget) {
-      rings.push({
-        lat: this.clickTarget.lat,
-        lng: this.clickTarget.lng,
-        alt: this.alturaRelevoEm(this.clickTarget.lat, this.clickTarget.lng),
-        maxR: 3.5,
-        speed: 4.5,
-        period: 900,
-        strength: 1.0,
-      });
-      points.push({
-        lat: this.clickTarget.lat,
-        lng: this.clickTarget.lng,
-        color: "#38bdf8",
-        // O MARCADOR DO CLIQUE SOBE JUNTO. Ele existe para dizer "foi AQUI", e
-        // um marcador enterrado sob a superfície de análise não diz nada.
-        alt: 0.015 + this.alturaRelevoEm(this.clickTarget.lat, this.clickTarget.lng),
-        radius: 0.35,
-        label: `Ponto selecionado (${this.clickTarget.lat.toFixed(2)}°, ${this.clickTarget.lng.toFixed(2)}°)`,
-      });
+      const alt = this.alturaRelevoEm(this.clickTarget.lat, this.clickTarget.lng);
+      rings.push({ lat: this.clickTarget.lat, lng: this.clickTarget.lng, alt,
+        maxR: 3.5, speed: 4.5, period: 900, strength: 1.0 });
+      points.push({ lat: this.clickTarget.lat, lng: this.clickTarget.lng, color: "#38bdf8",
+        // O MARCADOR DO CLIQUE SOBE JUNTO com a malha: ele existe para dizer
+        // "foi AQUI", e enterrado sob a superfície de análise não diz nada.
+        alt: 0.015 + alt, radius: 0.35,
+        label: `Ponto selecionado (${this.clickTarget.lat.toFixed(2)}°, ${this.clickTarget.lng.toFixed(2)}°)` });
     }
-
     this.g.ringsData(rings);
     this.g.pointsData(points);
   }
 
   // ------------------------------------------------------------ destruir
   dispose() {
+    this.ouvintes.abort(); this.zoomRoda = null;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     if (this.labelRaf) cancelAnimationFrame(this.labelRaf);
@@ -1886,9 +2683,16 @@ export class GlobeEngine {
     this.ro?.disconnect();
     if (this.onResize) window.removeEventListener("resize", this.onResize);
     this.piramide?.dispose();
+    this.descartarCampo();
+    this.mapaBase?.dispose();
+    this.marcadores?.dispose();
     this.piramide = null;
     this.fronteiras?.dispose();
     this.fronteiras = null;
+    this.estradas?.dispose();
+    this.estradas = null;
+    this.areas?.dispose();
+    this.areas = null;
     this.malha?.dispose();
     this.malha = null;
     this.atmosfera?.descartar();

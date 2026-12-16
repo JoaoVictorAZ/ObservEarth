@@ -40,6 +40,7 @@ import { type CampoEscalar, latDaLinha, lngDaColuna, medido, amostrarNaMalha } f
 import { type Parada, type ModoRampa, corDoValor, sRGBparaLinear } from "./rampa.ts";
 import type { PontoCritico } from "./extremos.ts";
 import { ORDEM } from "../ordemDesenho.ts";
+import { CORES_DO_EXTREMO } from "../marcadores/glifos.ts";
 
 const VERT = /* glsl */ `
   varying vec3 vN;
@@ -251,6 +252,23 @@ export class MalhaEscalar {
    * uma translúcida somaria mais uma camada ao problema que ela existe para
    * resolver. Linha não tapa nada.
    */
+  /**
+   * O RAIO DO PONTO MAIS ALTO da superfície levantada, em unidades da cena.
+   *
+   * Quem pergunta é a câmera: a superfície de análise é um TETO, e deixar a
+   * câmera passar por baixo dela põe o observador dentro da casca -- vê-se o
+   * avesso do dado e o planeta some. Era o relato de 23/09/2026 ("não deixar
+   * ir para debaixo da camada da Terra").
+   *
+   * Sem malha levantada devolve o raio da esfera: não há teto além do chão.
+   */
+  get raioDoTeto(): number {
+    if (!this.mesh || !this.grupo.visible) return this.raio;
+    // O campo é normalizado de 0 a 1 antes do exagero, então o teto é o
+    // exagero cheio -- não é preciso varrer os 65 mil vértices a cada quadro.
+    return this.raio * (1 + this.exagero);
+  }
+
   private atualizarAro() {
     if (this.descartada) return;
     const t = this.datum01;
@@ -405,12 +423,11 @@ export class MalhaEscalar {
     // constante na tela flutuaria descolado da malha ao girar o globo.
     const geoPino = new THREE.SphereGeometry(this.raio * 0.006, 10, 8);
 
-    const cores: Record<string, number> = {
-      maximo: 0xff5a3c,       // a mesma família quente da rampa de calor
-      minimo: 0x4aa8ff,
-      sela: 0xd8c26a,
-      degenerado: 0x9aa3ad,
-    };
+    // AS CORES VÊM DA TABELA COMPARTILHADA (`marcadores/glifos.ts`): o mesmo
+    // extremo é um pino aqui e um marcador no mapa plano, e duas tabelas para
+    // o mesmo conceito divergem no primeiro dia em que alguém mexer numa só.
+    const cores: Record<string, number> = Object.fromEntries(
+      Object.entries(CORES_DO_EXTREMO).map(([k, v]) => [k, Number.parseInt(v.slice(1), 16)]));
 
     const p = new THREE.Vector3();
     const base = new THREE.Vector3();

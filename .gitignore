@@ -25,7 +25,7 @@ rascunho/
 data/*.db
 data/*.db-shm
 data/*.db-wal
-
+*.md
 
 *.grib
 *.grib2
@@ -53,6 +53,20 @@ tools/medicao-*.json
 # Camada Bronze: dado bruto baixado da fonte. São ~90 MB por ano do INMET, e
 # repositório não é cache — o pipeline rebaixa quando precisa.
 data/bronze/
+# tiles de imagem baixados pelo servidor (server/tilesEmDisco.js): refazíveis
+data/tiles/
+# modelos Slab2 da USGS (server/slab2.js): 14 MB por região, baixados do
+# ScienceBase; o .bin é derivado do .xyz na primeira leitura
+data/slab2/
+# GeoTIFFs do GEBCO (server/gebco.js): ~0,9 GB por tile de 90°; baixados à mão
+data/gebco/
+# Faixas de COG e membros de zip ja baixados (server/cog.js, server/zipRemoto.js):
+# Copernicus DEM e FABDEM. Cache puro -- apagar nao perde nada, o servidor
+# rebaixa so o que a vista pedir.
+data/cog/
+# Natural Earth baixado uma vez (server/naturalEarth.js): dado de terceiros,
+# refeito do espelho se faltar.
+data/natural-earth/
 
 # `data/gold/estacoes.json` NÃO entra aqui, de propósito: são ~200 kB e é o que
 # faz a camada de estações funcionar para quem clona o repositório sem baixar
@@ -76,3 +90,4 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+/docs/evidencias

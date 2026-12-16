@@ -1,0 +1,113 @@
+ObservEarth — Etapa 2: viabilidade dos três pilotos
+================================================
+
+Este material verifica a preparação técnica das bases. As contagens abaixo
+descrevem a execução do código e não respondem às hipóteses do trabalho.
+
+1. Fogo e variabilidade climática
+--------------------------------
+Saída: saidas/fogo_oni_2010_2024.csv
+Fontes: MapBiomas Fogo 5.1 e ONI NOAA CPC, disponíveis na etapa 1.
+Unidade: bioma, ano e mês. São 1.080 linhas, com 1.080 associações ao ONI
+e nenhuma chave duplicada. O trimestre móvel é associado ao mês central.
+
+Perguntas candidatas
+H1. Como varia a área queimada mensal entre biomas e ao longo do ano?
+H2. Dentro do mesmo mês e bioma, como varia a área queimada com o ONI?
+
+Cuidados
+- O ONI é um índice de trimestre móvel. Períodos adjacentes se sobrepõem.
+- Comparar hectares exige considerar a área dos biomas. Para proporções,
+  obter denominadores compatíveis com a delimitação usada pelo MapBiomas.
+- A junção não estabelece causalidade nem mede habilidade de previsão.
+- Antes de inferência, considerar sazonalidade e dependência temporal.
+  A série não basta para atribuir mudanças à ação humana.
+
+Decisões possíveis para o notebook
+D1. Associar o ONI ao mês central e verificar unicidade da chave.
+D2. Comparar análise agregada com análise estratificada por mês.
+D3. Manter área em hectares com ressalva de escala ou obter denominadores
+    compatíveis antes de calcular proporções. Documentar a escolha.
+
+2. Extremos meteorológicos
+--------------------------
+Saída: saidas/temperatura_diaria_2024.csv
+Fonte: três CSVs horários do INMET na etapa 1.
+Unidade: estação e dia UTC. São 1.098 linhas. A regra de pelo menos 18
+horas válidas de máxima admite 1.085 dias; a de 22 horas admite 1.077.
+O máximo diário usa os máximos horários disponíveis. A hora anterior ao
+registro é atribuída ao dia UTC em que ela começa. A borda do arquivo anual
+pode deixar horas ausentes no primeiro ou último dia.
+
+Perguntas candidatas
+H1. Como varia a distribuição das máximas diárias entre as três estações?
+H2. Como muda a contagem de dias acima de um limiar ao exigir 18 ou 22 horas?
+
+Cuidados
+- As três estações são um recorte intencional. O ano de 2024 não constitui
+  referência climatológica de 30 anos. Um limiar de calor deve ser declarado
+  e justificado. Para anomalias locais, obter uma referência histórica.
+- Horas ausentes podem esconder o máximo verdadeiro. Os indicadores de
+  admissão usam cobertura da máxima horária, não de outra variável.
+
+Decisões possíveis
+D1. Comparar as regras de 18 e 22 horas com a mesma base.
+D2. Manter ausências sem imputar máximas não observadas.
+D3. Documentar o uso de dias UTC e a cobertura em cada estação.
+
+3. Trajetórias de ciclones
+--------------------------
+Saídas: saidas/trajetorias_na.csv e saidas/trajetorias_sa.csv
+Fonte: NOAA IBTrACS v04r01. O recorte Norte de 2015–2024 contém 11.362
+posições principais de 193 identificadores. O arquivo Sul da etapa 1 contém
+119 posições de 3 identificadores principais no catálogo fornecido.
+Esses números incluem sistemas de diferentes naturezas. Para estudar
+furacões, definir e aplicar uma regra de classificação documentada.
+
+Perguntas candidatas
+H1. Como se distribuem as trajetórias dos sistemas selecionados por temporada?
+H2. Como varia a intensidade ao longo das trajetórias selecionadas?
+
+Cuidados
+- Cada linha representa uma posição, e não um ciclone inteiro.
+- Verificar NATURE e a convenção da agência antes de classificar furacões.
+- WMO_WIND e USA_WIND estão em nós. Períodos de média podem variar entre
+  agências. A saída mantém a agência associada ao vento WMO.
+- A seleção norte usa TRACK_TYPE main. Um SID pode cruzar bacias.
+- Para desenhos de trajetória, tratar a passagem pelo antimeridiano.
+
+Decisões possíveis
+D1. Selecionar trajetórias principais e verificar duplicidades de SID e hora.
+D2. Comparar medidas de vento disponíveis e escolher uma convenção.
+D3. Definir o filtro de natureza/intensidade e validar a contagem por SID.
+
+4. Escolha sugerida
+-------------------
+Fogo e ONI tem integração pronta e ligação direta com ecologia e clima.
+Temperatura tem preparação simples e comparação concreta de cobertura.
+Ciclones oferece o maior potencial de animação geográfica e requer cuidado
+com a classificação. A escolha depende de a base não ter sido usada nas aulas.
+As perguntas e decisões acima são propostas. O aluno deve produzir as próprias
+interpretações e conclusões, conforme o enunciado.
+
+5. Reprodução
+-------------
+Na raiz do projeto:
+  python estudos/etapa2/preparar_pilotos.py
+
+O script usa os arquivos da etapa 1 e dados/ibtracs_na_2015_2024.csv.
+O manifesto desse arquivo registra URL, hash e filtros. Para nova coleta,
+coletar_ciclones.py requer Python 3.11+ e acesso à internet. O catálogo NOAA
+pode sofrer revisões. A coleta preserva o arquivo existente.
+
+saidas/diagnostico.json registra as contagens e hashes da execução.
+Os CSVs preparados são pilotos. Não há notebook final ou conclusão acadêmica
+incluídos nesta etapa.
+
+Referências
+https://brasil.mapbiomas.org/iniciativas-e-produtos/fogo/mapeamento-anual/mensal/
+https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso/
+https://portal.inmet.gov.br/dadoshistoricos
+https://www.ncei.noaa.gov/products/international-best-track-archive
+https://doi.org/10.25921/82ty-9e16
+https://www.ncei.noaa.gov/sites/default/files/2021-07/IBTrACS_v04_column_documentation.pdf

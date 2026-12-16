@@ -88,6 +88,9 @@ interface LayerState {
   estacoesOn: boolean;
   hycomOn: boolean;
   relevoOn: boolean;
+  areasOn: boolean;
+  /** ciclones tropicais ativos (NHC/NOAA); ver src/marcadores/glifos.ts */
+  ciclonesOn: boolean;
 
   windInfo: string | null;
   isoInfo: string | null;
@@ -118,6 +121,8 @@ interface LayerState {
   setEstacoesOn: (on: boolean) => void;
   setHycomOn: (on: boolean) => void;
   setRelevoOn: (on: boolean) => void;
+  setAreasOn: (on: boolean) => void;
+  setCiclonesOn: (on: boolean) => void;
 
   setWindInfo: (info: string | null) => void;
   setIsoInfo: (info: string | null) => void;
@@ -150,6 +155,14 @@ export const useLayerStore = create<LayerState>((set, get) => ({
   // ligar tudo sozinho tira do usuário a escolha do que olhar.
   estacoesOn: false,
   relevoOn: false,
+  // LIGADA POR PADRÃO. Camada nova atrás de interruptor desligado é camada
+  // que ninguém vê: o aplicativo padrão continuaria idêntico, e o trabalho
+  // leria como "nada aconteceu". O custo é um tile de ~50 kB por vista a
+  // partir do nível 6, cacheado em disco no servidor e no navegador.
+  areasOn: true,
+  // Ligada por padrão: são poucos eventos, e quando existe um ciclone ele é a
+  // coisa mais importante na tela.
+  ciclonesOn: true,
   hycomOn: false,
 
   windInfo: null,
@@ -186,6 +199,8 @@ export const useLayerStore = create<LayerState>((set, get) => ({
   setHospitalsOn: (hospitalsOn) => set({ hospitalsOn }),
   setEstacoesOn: (estacoesOn) => set({ estacoesOn }),
   setRelevoOn: (relevoOn) => set({ relevoOn }),
+  setAreasOn: (areasOn) => set({ areasOn }),
+  setCiclonesOn: (ciclonesOn) => set({ ciclonesOn }),
   setHycomOn: (hycomOn) => set({ hycomOn }),
 
   setWindInfo: (windInfo) => set({ windInfo }),

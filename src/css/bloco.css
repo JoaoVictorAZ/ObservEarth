@@ -143,6 +143,9 @@
 }
 .bloco-seg-btn:hover { color: var(--ink-2); border-color: var(--rule-hi); }
 .bloco-seg-on { color: var(--void); background: var(--fam-analise); border-color: var(--fam-analise); }
+/* Quatro camadas não cabem numa linha da coluna lateral: quebram em duas. */
+.bloco-seg-quebra { flex-wrap: wrap; }
+.bloco-seg-quebra .bloco-seg-btn { flex: 1 1 45%; padding-left: var(--s-2); padding-right: var(--s-2); }
 .bloco-seg-un { flex: none; font-size: var(--t-micro); color: var(--ink-4); padding-left: 2px; }
 
 .bloco input[type="range"] {

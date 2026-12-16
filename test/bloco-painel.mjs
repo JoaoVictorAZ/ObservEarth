@@ -166,17 +166,35 @@ await fs.writeFile(arquivoFalso, `
 export class BlocoCena {
   constructor() { this.relevos = 0; this.estado = { estratoM: 100 }; globalThis.__cenasFalsas.push(this); }
   redimensionar() {}
-  definirRelevo() { this.relevos++; }
+  definirRelevo(relevo) { if (relevo) this.relevos++; this.ultimoRelevo = relevo; }
   definirCampo() {}
   definirExagero() {}
   definirMostrarCampo() {}
   definirMostrarParedes() {}
+  definirCurvas() {}
+  definirRampaAdaptativa() {}
+  definirFaixas() {}
+  definirAgua() {}
+  definirRegua() {}
+  definirPercentis() {}
+  definirMultiploCurvas() {}
+  definirLimiarMar() {}
+  definirCampoLocal() {}
   definirAlturaCampo() {}
   definirOpacidadeCampo() {}
+  // Camadas de análise do recorte padrão (passo 1).
+  definirCamada() {}
+  definirSol() {}
+  definirAnalise() {}
   dispose() {}
 }
 `, "utf8");
 
+// A CENA FALSA É A DA GRADE (BlocoCena), e o recorte padrão agora é por tiles
+// (passo 2). Os testes daqui para baixo trancam defeitos DO CAMINHO POR GRADE,
+// que continua vivo como rota de volta -- então este pacote nasce nele.
+// TERRAIN_CONFIG é lido na carga do módulo, e cada pacote é uma instância nova.
+globalThis.location = { search: "?terrainPath=worker" };
 const falso = await empacotar("falso", arquivoFalso);
 const criadas = globalThis.__cenasFalsas;
 
@@ -188,7 +206,7 @@ await okA("FECHAR E REABRIR: a cena nova recebe o relevo que já estava carregad
   const raiz = createRoot(document.getElementById("raiz"));
   await act(async () => { raiz.render(React.createElement(falso.BlocoPanel)); });
 
-  const CHAVE_PONTO = `${(-23.55).toFixed(4)}|${(-46.63).toFixed(4)}|60`;
+  const CHAVE_PONTO = `${(-23.55).toFixed(4)}|${(-46.63).toFixed(4)}|60|medio`;
   const relevo = {
     campo: { nx: 32, ny: 32 },
     minimo: 12, maximo: 830, resolucaoM: 90, nivel: 10, tiles: 4, tilesFalhos: 0,
@@ -220,6 +238,11 @@ await okA("FECHAR E REABRIR: a cena nova recebe o relevo que já estava carregad
   assert.ok(ultima, "nenhuma cena foi construída");
   assert.ok(ultima.relevos > 0,
     "a última cena construída nunca recebeu `definirRelevo`: é o palco preto");
+  assert.equal(ultima.ultimoRelevo, relevo);
+  await act(async () => { ultima.onPreparation(true, null); });
+  assert.ok(document.getElementById('raiz').textContent.includes('montando o terreno'));
+  await act(async () => { ultima.onPreparation(false, 'Falha controlada do worker'); });
+  assert.ok(document.getElementById('raiz').textContent.includes('Falha controlada do worker'));
 
   await act(async () => { falso.useBlocoStore.getState().fechar(); raiz.unmount(); });
 });
@@ -238,10 +261,10 @@ await okA("MINIMIZAR e expandir reconstrói a cena", async () => {
   assert.ok(botao, "o botão de minimizar sumiu do cabeçalho");
 
   await act(async () => { botao.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); });
-  assert.ok(!document.querySelector(".bloco-canvas"), "minimizar não escondeu o palco");
+  assert.ok(!document.querySelector(".bloco-tela"), "minimizar não escondeu o palco");
 
   await act(async () => { botao.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); });
-  assert.ok(document.querySelector(".bloco-canvas"), "expandir não trouxe o palco de volta");
+  assert.ok(document.querySelector(".bloco-tela"), "expandir não trouxe o palco de volta");
   assert.ok(criadas.length > antes,
     "o canvas voltou mas nenhuma cena foi construída para ele");
 

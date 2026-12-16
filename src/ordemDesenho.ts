@@ -54,6 +54,15 @@ export const ORDEM = {
   /** a esfera do globe.gl, com teste de profundidade de verdade */
   BASE: 0,
 
+  /**
+   * O MAPA DE BASE POR TILES (Sentinel-2 ou OpenStreetMap), nível a nível.
+   * Acima da esfera e ABAIXO de qualquer camada de dado: a base é o chão, e a
+   * imagem de satélite do dia escolhida pelo usuário continua por cima dela.
+   * Treze níveis a 0,1 cabem entre BASE (0) e IMAGEM (2).
+   */
+  MAPA_BASE: 0.5,
+  MAPA_BASE_PASSO: 0.1,
+
   /** a textura única do mundo inteiro — o piso da imagem */
   IMAGEM: 2,
 
@@ -64,6 +73,21 @@ export const ORDEM = {
    */
   TILE_BASE: 2.1,
   TILE_PASSO: 0.05,
+
+  /**
+   * ÁREA: unidade de conservação, terra indígena, mancha urbana, cobertura.
+   *
+   * Acima de todo tile de imagem -- `ordemDoTile(NIVEL_MAX = 7)` dá 2,45 -- e
+   * ABAIXO das linhas. A ordem entre as duas não é indiferente: o preenchimento
+   * de área é translúcido, e com ele por cima a costa e a rodovia ficariam
+   * tingidas de verde ou de âmbar dentro de um parque. Linha é referência, e
+   * referência não muda de cor por causa do que ela atravessa.
+   *
+   * O passo por nível é pequeno (0,002) para os treze níveis caberem entre
+   * AREAS e FRONTEIRAS: 2,5 + 13 × 0,002 = 2,526 < 2,6.
+   */
+  AREAS: 2.5,
+  AREAS_PASSO: 0.002,
 
   /**
    * FRONTEIRAS: costa, limites internacionais e divisas estaduais.
@@ -92,6 +116,10 @@ export const ORDEM = {
 } as const;
 
 /** Ordem de um tile do nível `z`. Mais fino, mais na frente. */
+export function ordemDoMapaBase(z: number): number {
+  return ORDEM.MAPA_BASE + Math.max(0, z) * ORDEM.MAPA_BASE_PASSO;
+}
+
 export function ordemDoTile(z: number): number {
   return ORDEM.TILE_BASE + Math.max(0, z) * ORDEM.TILE_PASSO;
 }

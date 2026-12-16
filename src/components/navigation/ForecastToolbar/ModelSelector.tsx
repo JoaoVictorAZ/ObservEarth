@@ -9,6 +9,7 @@ export const ModelSelector: React.FC = () => {
     <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
       <span style={labelStyle}>MODELO</span>
       <select
+        aria-label="Modelo"
         style={selectStyle}
         value={kind === "field" && layer ? layer : "wind"}
         onChange={(e) => selectLayer("field", e.target.value)}

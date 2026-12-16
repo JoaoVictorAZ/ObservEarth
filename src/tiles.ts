@@ -53,10 +53,35 @@ export const ladoGraus = (z: number) => 360 / colunas(z);
  * Passar disso é ampliar pixel inventado e gastar cota por nada.
  */
 export const NIVEL_MAX = 7;
+/** teto absoluto da grade, para qualquer fonte */
+export const NIVEL_TETO = 18;
 export const TILE_PX = 512;
 
-export function grausPorPixel(z: number): number {
-  return ladoGraus(z) / TILE_PX;
+export function grausPorPixel(z: number, tilePx = TILE_PX): number {
+  return ladoGraus(z) / tilePx;
+}
+
+/**
+ * O QUE MUDA DE UMA FONTE DE TILES PARA OUTRA: o tamanho do tile e até onde a
+ * fonte tem dado. O GIBS é pedido a 512 px e acaba no nível 7 (~305 m); o
+ * mosaico Sentinel-2 da base vem em 256 px e tem dado até o nível 13 (~10 m).
+ * A grade é a MESMA -- nível 0 = dois tiles de 180° --, então o nível z de uma
+ * cai exatamente sobre o nível z da outra.
+ */
+export interface FonteDeTiles {
+  tilePx?: number;
+  nivelMax?: number;
+  /**
+   * Teto de TEXEIS por vista, para quem pode gastar mais que `TILES_MAX`.
+   *
+   * Presente = o orçamento desta fonte sai da JANELA (ver `tilesMaxDa`), e não
+   * de uma contagem fixa de tiles. Só faz sentido para fonte que não gasta
+   * cota: o mapa de base é baixado uma vez e guardado em disco pelo backend,
+   * então o que sobra de custo é memória de GPU -- e é ela que este teto
+   * limita. Ausente = o orçamento de sempre, que é o de quem paga por
+   * requisição (o GIBS) ou por byte (as camadas vetoriais).
+   */
+  tetoTexels?: number;
 }
 
 /**
@@ -67,7 +92,8 @@ export function grausPorPixel(z: number): number {
  * diferença que o olho não vê. Arredondar por baixo aceita uma leve suavização
  * e é o que praticamente todo visualizador de mapa faz.
  */
-export function nivelPara(grausVisiveis: number, larguraPx: number, dpr = 1): number {
+export function nivelPara(grausVisiveis: number, larguraPx: number, dpr = 1, fonte: FonteDeTiles = {}): number {
+  const tilePx = fonte.tilePx ?? TILE_PX, nivelMax = fonte.nivelMax ?? NIVEL_MAX;
   // OS DOIS ARGUMENTOS PRECISAM SER DO MESMO EIXO. Passar graus de ALTURA com
   // pixels de LARGURA subestima a resolução necessária pela proporção da tela
   // — 1,78 numa tela 16:9 — e escolhe um nível fino demais. O efeito não é
@@ -88,10 +114,10 @@ export function nivelPara(grausVisiveis: number, larguraPx: number, dpr = 1): nu
   // Medido: uma vista de 10° em 1920 px pedia 48 tiles sem tolerância e pede
   // 12 com ela, aceitando uma imagem 6% mais macia.
   const folga = alvo * 1.3;
-  for (let z = 0; z <= NIVEL_MAX; z++) {
-    if (grausPorPixel(z) <= folga) return z;
+  for (let z = 0; z <= nivelMax; z++) {
+    if (grausPorPixel(z, tilePx) <= folga) return z;
   }
-  return NIVEL_MAX;
+  return nivelMax;
 }
 
 /** Traz uma longitude qualquer para [-180, 180). */
@@ -108,7 +134,9 @@ const enrola = (lng: number) => ((lng + 540) % 360 + 360) % 360 - 180;
 export function tilesEm(
   lng0: number, lat0: number, lng1: number, lat1: number, z: number,
 ): Tile[] {
-  const nz = Math.max(0, Math.min(NIVEL_MAX, Math.floor(z)));
+  // O teto aqui é de SEGURANÇA (2^19 colunas), não de fonte: quem decide até
+  // onde cada fonte vai é nivelPara, com o nivelMax dela.
+  const nz = Math.max(0, Math.min(NIVEL_TETO, Math.floor(z)));
   const lado = ladoGraus(nz);
   const nCol = colunas(nz);
   const nLin = linhas(nz);
@@ -156,6 +184,75 @@ export function tilesEm(
 export const TILES_MAX = 40;
 
 /**
+ * O MESMO ORÇAMENTO, NA UNIDADE QUE CUSTA. (14/10/2026)
+ *
+ * O relato foi "a qualidade do mapa não melhora quando eu aproximo", e a causa
+ * é esta linha acima: `TILES_MAX` conta TILES, e tile não tem tamanho fixo. O
+ * número 40 foi derivado para o GIBS, que vem em 512 px -- são 10,5 milhões de
+ * texeis. O mapa de base vem da EOX em 256 px, e 40 tiles dele são 2,6
+ * milhões: UM QUARTO da mesma conta. A base nunca podia ficar nítida.
+ *
+ * Medido em 14/10/2026, numa janela de 1440 px, voando sobre São Paulo: o
+ * nível da base ficou em 7 nas altitudes 0,10 / 0,07 / 0,05 -- duas
+ * aproximações seguidas sem um pixel de detalhe novo. Em 0,05 o nível certo
+ * pedia 45 tiles, cinco acima do teto, e o corte derrubava um nível INTEIRO,
+ * passando a usar 15 dos 40 tiles permitidos. O orçamento sobrava e a imagem
+ * saía quatro vezes mais grossa.
+ *
+ * `TEXEL_POR_PIXEL` é o pior caso de uma pirâmide que arredonda o nível POR
+ * BAIXO com a folga de 1,3 de `nivelPara`: a razão texel/pixel fica entre
+ * 1/1,3 e 2/1,3 em cada eixo, e no pior caso a área é (2/1,3)² = 2,37.
+ * Orçar menos que isso é garantir que algum zoom caia um nível.
+ */
+export const TEXEL_POR_EIXO = 2 / 1.3;
+export const TEXEL_POR_PIXEL = TEXEL_POR_EIXO ** 2;
+/** O orçamento de sempre, em texeis: 40 tiles de 512 px. */
+export const TEXELS_MAX = TILES_MAX * TILE_PX * TILE_PX;
+
+/**
+ * Quantos tiles esta fonte pode gastar nesta janela.
+ *
+ * Sem `tetoTexels`, devolve `TILES_MAX` -- nada muda para quem paga por
+ * requisição. Com ele, o orçamento sai da JANELA: a tela é que decide quantos
+ * texeis precisam existir, e nenhuma outra grandeza sabe isso.
+ *
+ * A BORDA É O TERMO QUE DOMINA, e esquecê-la foi o primeiro erro desta conta.
+ * Multiplicar os pixels da janela por `TEXEL_POR_PIXEL` orça os tiles CHEIOS e
+ * ignora que a grade não se alinha com a vista: um recorte de 7,5 por 4,7
+ * tiles ocupa 9 por 6 CÉLULAS, porque sobra meio tile em cada um dos quatro
+ * lados. São 53% a mais, e era exatamente o que faltava -- a primeira versão
+ * desta função dava 40 tiles numa vista que pedia 45, e portanto não mudava
+ * nada no caso medido. Por isso a conta é feita POR EIXO, com o `+ 1` do
+ * ladrilho parcial, e só depois multiplicada.
+ *
+ * O PISO é `TILES_MAX` tiles DESTA fonte, e não os 10,5 milhões de texeis do
+ * GIBS. A diferença importa: numa janela pequena a conta da janela dá menos
+ * que o orçamento antigo, e o piso garante que a mudança nunca piore nenhum
+ * caso -- mas forçar o orçamento do GIBS num tile de 256 px manteria 160
+ * tiles vivos numa janela de 800 px, que é memória gasta por nada.
+ *
+ * O TETO é da fonte, e existe porque honrar a densidade 2 de uma tela grande
+ * pede quatro vezes mais texeis que a densidade 1: sem limite, uma tela 4K
+ * reservaria centenas de megabytes de GPU.
+ */
+export function tilesMaxDa(
+  fonte: FonteDeTiles, larguraPx: number, alturaPx: number, dpr: number,
+): number {
+  if (!fonte.tetoTexels) return TILES_MAX;
+  const tilePx = fonte.tilePx ?? TILE_PX;
+  const d = Math.max(1, Math.min(2, Number.isFinite(dpr) ? dpr : 1));
+  const w = Number.isFinite(larguraPx) ? Math.max(1, larguraPx * d) : 1;
+  const h = Number.isFinite(alturaPx) ? Math.max(1, alturaPx * d) : 1;
+  // Tiles por eixo no pior caso: a janela no nível sobre-amostrado, mais o
+  // ladrilho parcial de cada ponta.
+  const eixo = (px: number) => (px * TEXEL_POR_EIXO) / tilePx + 1;
+  const janela = eixo(w) * eixo(h) * tilePx * tilePx;
+  const piso = TILES_MAX * tilePx * tilePx;
+  const texels = Math.max(piso, Math.min(fonte.tetoTexels, janela));
+  return Math.max(4, Math.round(texels / (tilePx * tilePx)));
+}
+
+/**
  * O plano de tiles de uma vista: qual nível, e quais tiles.
  *
  * Mora aqui, e não no motor, porque é a decisão que gasta cota — e decisão que
@@ -163,15 +260,58 @@ export const TILES_MAX = 40;
  */
 export function planoDeTiles(
   lng0: number, lat0: number, lng1: number, lat1: number,
-  larguraGraus: number, larguraPx: number, dpr = 1,
+  larguraGraus: number, larguraPx: number, dpr = 1, fonte: FonteDeTiles = {},
 ): { z: number; lista: Tile[] } {
-  let z = nivelPara(larguraGraus, larguraPx, dpr);
+  // A ALTURA DA JANELA EM PIXELS SAI DA PRÓPRIA CAIXA, e não de um argumento
+  // novo. A caixa vem da calota (ou da janela do mapa plano), que foi montada
+  // a partir do fov e do aspecto da tela -- então a proporção dela JÁ É a
+  // proporção da tela, e `larguraPx` basta para recuperar a altura. Passar
+  // `alturaPx` por fora obrigaria a mexer em `atualizar` de quatro pirâmides
+  // para reconstruir um número que já está aqui.
+  const alturaPx = larguraPx * ((lat1 - lat0) / Math.max(1e-6, larguraGraus));
+  const teto = tilesMaxDa(fonte, larguraPx, alturaPx, dpr);
+  let z = nivelPara(larguraGraus, larguraPx, dpr, fonte);
   let lista = tilesEm(lng0, lat0, lng1, lat1, z);
-  while (lista.length > TILES_MAX && z > 0) {
+  while (lista.length > teto && z > 0) {
     z--;
     lista = tilesEm(lng0, lat0, lng1, lat1, z);
   }
   return { z, lista };
+}
+
+/**
+ * OS NÍVEIS DE RESERVA DA VISTA. (15/10/2026)
+ *
+ * O piso das pirâmides era o nível 0: dois tiles de 180°. Ele segura a tela
+ * durante uma troca de ZOOM, porque o nível anterior ainda cobre a vista. Num
+ * ARRASTO, não: a borda que entra na tela nunca foi pedida em nível nenhum, e
+ * até o tile fino chegar ela mostrava o nível mais grosso que sobrava -- o 0,
+ * ou o da vista de planeta --, um borrão que aparece e some a cada arrasto.
+ * Era parte do "pisca" relatado.
+ *
+ * MEDIDO na bancada (cap/borda2-*, tiles de base em cor do nível, 900 ms de
+ * latência, dois arrastos de 900 px a 0,003 raio sobre o Rio): 200 ms depois
+ * do arrasto, 28% da tela ainda não tinha o nível 12. Sem os degraus, esses
+ * 28% mostravam o nível 3 (512 vezes mais grosso); com eles, o nível 9 (8
+ * vezes). O nível 12 cobria 71% nos dois casos.
+ *
+ * A reserva passa a ter DOIS degraus intermediários sobre a vista: 3 e 6
+ * níveis acima (8 e 64 vezes mais grossos). Custam poucos tiles -- a vista
+ * inteira cabe em 1 a 4 tiles do degrau de cima -- e, por cobrirem 8 vezes a
+ * área, o arrasto anda dentro deles sem pedir nada. Os níveis 0 continuam
+ * sendo o piso do planeta.
+ */
+export const DEGRAUS_DA_RESERVA = Object.freeze([3, 6]);
+
+export function tilesDeReserva(
+  lng0: number, lat0: number, lng1: number, lat1: number, z: number,
+): Tile[] {
+  const fora: Tile[] = [];
+  for (const d of DEGRAUS_DA_RESERVA) {
+    if (z - d < 1) break;
+    fora.push(...tilesEm(lng0, lat0, lng1, lat1, z - d));
+  }
+  return fora;
 }
 
 /** BBOX no formato que o servidor espera: sul,oeste,norte,leste, sempre em faixa. */

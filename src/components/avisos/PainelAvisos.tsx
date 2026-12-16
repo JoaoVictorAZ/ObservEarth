@@ -68,7 +68,12 @@ const Linha: React.FC<{ a: Aviso; agora: number }> = ({ a, agora }) => {
     <article className={`avi ${vigente ? "avi-vigente" : ""}`}>
       <header className="avi-topo">
         <span className="avi-sev" style={{ background: cor }} aria-hidden="true" />
-        <h4 className="avi-evento">{a.evento}</h4>
+        {/* h3, e nao h4: o titulo do painel acima e um h2, e pular de h2
+            para h4 quebra a ordem dos cabecalhos -- um leitor de tela
+            anuncia um nivel que nao existe e quem navega por cabecalho
+            perde a entrada. O estilo vem da classe, entao a aparencia nao
+            muda. (Lighthouse, 15/10/2026) */}
+        <h3 className="avi-evento">{a.evento}</h3>
         <span className="avi-grau" style={{ color: cor }}>{a.severidade}</span>
       </header>
 

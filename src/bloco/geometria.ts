@@ -20,7 +20,7 @@
 import { type CampoEscalar, medido } from "../malha/campo.ts";
 import {
   type Caixa, latDaLinhaDoBloco, lngDaColunaDoBloco, tamanhoKm,
-} from "./relevo.ts";
+} from "./relevoCalculo.ts";
 
 /** Escala de cena: quilômetros por grau, e o centro da caixa. */
 export interface Metrica {
@@ -58,6 +58,14 @@ export interface MalhaBruta {
   posicao: Float32Array;
   /** altitude em METROS por vértice, para os estratos da parede */
   altitude: Float32Array;
+  /**
+   * SÓ NO CAMINHO POR TILES: o papel de cada vértice. (E5.1/E5.5)
+   *
+   * 0 = terreno · 1 = base de saia de LOD · 2 = base de parede do recorte.
+   * O bloco por grade não tem este atributo porque não tem LOD, e a parede dele
+   * é malha separada com material próprio.
+   */
+  saia?: Float32Array;
   indice: Uint32Array;
   vertices: number;
   triangulos: number;
@@ -76,7 +84,7 @@ export interface MalhaBruta {
  * platô no nível do mar que ninguém mediu.
  */
 export function malhaDoTerreno(
-  campo: CampoEscalar, cx: Caixa, exagero: number, piso: number,
+  campo: CampoEscalar, cx: Caixa, piso: number,
 ): MalhaBruta {
   const { nx, ny } = campo;
   const m = metricaDa(cx);
@@ -93,13 +101,14 @@ export function malhaDoTerreno(
       const tem = medido(campo, k);
       const h = tem ? campo.valores[k] : piso;
       posicao[k * 3] = (lng - m.lngC) * m.kmPorLng;
-      posicao[k * 3 + 1] = kmDeMetros(h, exagero);
+      posicao[k * 3 + 1] = kmDeMetros(h, 1);
       posicao[k * 3 + 2] = (m.latC - lat) * m.kmPorLat;
       altitude[k] = h;
     }
   }
 
-  const idx: number[] = [];
+  const idx = new Uint32Array((nx - 1) * (ny - 1) * 6);
+  let indiceN = 0;
   for (let j = 0; j < ny - 1; j++) {
     for (let i = 0; i < nx - 1; i++) {
       const a = j * nx + i, b = j * nx + i + 1;
@@ -120,25 +129,61 @@ export function malhaDoTerreno(
       //
       // `malha3d.ts` já tinha batido exatamente nisto, e o comentário de lá diz
       // que custou uma versão inteira. Aqui custou um dia.
-      idx.push(a, c, b, a, d, c);
+      idx.set([a, c, b, a, d, c], indiceN); indiceN += 6;
     }
   }
 
   return {
     posicao, altitude,
-    indice: new Uint32Array(idx),
+    indice: idx.subarray(0, indiceN),
     vertices: n,
-    triangulos: idx.length / 3,
+    triangulos: indiceN / 3,
   };
 }
 
 /**
- * Profundidade do bloco abaixo do ponto mais baixo do terreno, em km de cena.
+ * A ROCHA ABAIXO DO PONTO MAIS BAIXO, agora em METROS DE ALTITUDE.
  *
- * É uma fração da LARGURA, e não da amplitude do relevo. Um bloco de planície
- * teria parede de dois pixels se a profundidade dependesse do relevo — e a
- * parede é justamente onde a escala vertical pode ser lida.
+ * -----------------------------------------------------------------------------
+ * POR QUE DEIXOU DE SER KM DE CENA — E5.2
+ * -----------------------------------------------------------------------------
+ * A versão anterior devolvia quilômetros de cena, calculados a partir da
+ * largura do bloco e do exagero em vigor. Isso amarrava a geometria da parede
+ * ao exagero: mudar o controle obrigava a refazer a malha inteira, que é
+ * exatamente o que a E5.2 pede para eliminar.
+ *
+ * Em metros de altitude, TODA a geometria do bloco passa a ser
+ * `y = altitude/1000`, sem exceção — e o exagero vira uma multiplicação no
+ * vértice. O terreno, a saia, o piso e a água ficam no mesmo espaço, e o
+ * controle deixa de tocar em buffer.
+ *
+ * A profundidade passa a acompanhar a AMPLITUDE em vez da largura. É uma troca
+ * de significado, e ela melhora: a parede existe para sustentar o relevo, e num
+ * bloco fundo ela deve ser funda. O piso de 150 m preserva o motivo original da
+ * regra antiga — num bloco de planície a parede ainda tem o que mostrar.
  */
+export function profundidadeM(amplitudeM: number): number {
+  if (!Number.isFinite(amplitudeM) || amplitudeM <= 0) return 150;
+  return Math.max(150, amplitudeM * 0.35);
+}
+
+/**
+ * O PISO DO RECORTE POR TILES, da união de todas as faixas conhecidas.
+ *
+ * Mínimos e máximos de várias origens (a amostra das raízes e cada tile
+ * desenhado); `Infinity` onde a origem ainda não existe. O piso desce em
+ * degraus de um estrato (no mínimo 10 m), para a base da parede não tremer a
+ * cada tile novo. Sem nenhuma faixa, vale a planície: 0 m e o vão de 150 m.
+ * O porquê está em `atualizarPiso`, em terrain/adapters/tiledScene.ts.
+ */
+export function pisoDoRecorte(minimos: readonly number[], maximos: readonly number[], estratoM: number): { piso: number; alto: number } {
+  let mn = Math.min(...minimos), mx = Math.max(...maximos);
+  if (!Number.isFinite(mn) || !Number.isFinite(mx)) { mn = 0; mx = 0; }
+  const passo = Math.max(10, Number.isFinite(estratoM) ? estratoM : 10);
+  return { piso: Math.floor((mn - profundidadeM(mx - mn)) / passo) * passo, alto: mx };
+}
+
+/** @deprecated Usada só por testes antigos; ver `profundidadeM`. */
 export function profundidadeKm(larguraKm: number, extensaoKm = 0): number {
   // A LARGURA SOZINHA DAVA UMA PAREDE QUE ENGOLIA A CENA.
   //
@@ -200,7 +245,7 @@ export interface Agua {
  * terem exatamente a mesma cara.
  */
 export function aguaDoBloco(
-  malha: MalhaBruta, nx: number, ny: number, exagero: number,
+  malha: MalhaBruta, nx: number, ny: number,
   /**
    * Abaixo de quantos metros uma célula conta como mar.
    *
@@ -217,7 +262,7 @@ export function aguaDoBloco(
   /** máscara de "este ponto foi medido"; sem ela, tudo conta como medido */
   valido?: Uint8Array,
 ): Agua {
-  const y0 = kmDeMetros(0, exagero);
+  const y0 = 0;   // o nivel do mar e' zero em qualquer exagero
   const p = malha.posicao, a = malha.altitude;
   const n = nx * ny;
 
@@ -237,17 +282,17 @@ export function aguaDoBloco(
   const ehBaixo = (k: number) =>
     a[k] < -limiarM && (!valido || valido[k] === 1);
 
-  const fila: number[] = [];
+  const fila = new Uint32Array(n); let filaN = 0;
   const semear = (k: number) => {
     if (marcado[k] || !ehBaixo(k)) return;
     marcado[k] = 1;
-    fila.push(k);
+    fila[filaN++] = k;
   };
   for (let i = 0; i < nx; i++) { semear(i); semear((ny - 1) * nx + i); }
   for (let j = 0; j < ny; j++) { semear(j * nx); semear(j * nx + nx - 1); }
 
-  while (fila.length) {
-    const k = fila.pop() as number;
+  while (filaN) {
+    const k = fila[--filaN];
     const i = k % nx, j = (k - i) / nx;
     if (i > 0) semear(k - 1);
     if (i < nx - 1) semear(k + 1);
@@ -255,14 +300,22 @@ export function aguaDoBloco(
     if (j < ny - 1) semear(k + nx);
   }
 
-  const pos: number[] = [];
-  const prof: number[] = [];
-  const sup: number[] = [];
+  let verticesTopo = 0;
+  for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const a = j * nx + i;
+    if (marcado[a] && marcado[a + 1] && marcado[a + nx] && marcado[a + nx + 1]) verticesTopo += 6;
+  }
+  const capacidade = verticesTopo + 12 * (nx + ny - 2);
+  const pos = new Float32Array(capacidade * 3), prof = new Float32Array(capacidade), sup = new Float32Array(capacidade);
+  let posN = 0, profN = 0, supN = 0;
+  const addPos = (...v: number[]) => { pos.set(v, posN); posN += v.length; };
+  const addProf = (...v: number[]) => { prof.set(v, profN); profN += v.length; };
+  const addSup = (...v: number[]) => { sup.set(v, supN); supN += v.length; };
 
   const vTopo = (k: number) => {
-    pos.push(p[k * 3], y0, p[k * 3 + 2]);
-    prof.push(Math.max(0, -a[k]));
-    sup.push(1);
+    addPos(p[k * 3], y0, p[k * 3 + 2]);
+    addProf(Math.max(0, -a[k]));
+    addSup(1);
   };
 
   // ---- a superfície, só sobre o que está submerso --------------------------
@@ -291,10 +344,10 @@ export function aguaDoBloco(
     const bx = p[kb * 3], bz = p[kb * 3 + 2];
     const pa = Math.max(0, -a[k]), pb = Math.max(0, -a[kb]);
 
-    pos.push(ax, ya, az, bx, yb, bz, ax, y0, az);
-    prof.push(pa, pb, pa); sup.push(0, 0, 0);
-    pos.push(bx, yb, bz, bx, y0, bz, ax, y0, az);
-    prof.push(pb, pb, pa); sup.push(0, 0, 0);
+    addPos(ax, ya, az, bx, yb, bz, ax, y0, az);
+    addProf(pa, pb, pa); addSup(0, 0, 0);
+    addPos(bx, yb, bz, bx, y0, bz, ax, y0, az);
+    addProf(pb, pb, pa); addSup(0, 0, 0);
   };
 
   for (let i = 0; i < nx - 1; i++) {
@@ -307,10 +360,10 @@ export function aguaDoBloco(
   }
 
   return {
-    posicao: new Float32Array(pos),
-    profundidade: new Float32Array(prof),
-    superficie: new Float32Array(sup),
-    triangulos: pos.length / 9,
+    posicao: pos.subarray(0, posN),
+    profundidade: prof.subarray(0, profN),
+    superficie: sup.subarray(0, supN),
+    triangulos: posN / 9,
   };
 }
 
@@ -337,13 +390,13 @@ export interface Saia {
  */
 export function saiaDoBloco(
   malha: MalhaBruta, nx: number, ny: number,
-  minimoM: number, exagero: number, larguraKm: number, maximoM = minimoM,
+  minimoM: number, maximoM = minimoM,
 ): Saia {
-  const fundo = profundidadeKm(larguraKm, Math.abs(kmDeMetros(maximoM - minimoM, exagero)));
-  const pisoY = kmDeMetros(minimoM, exagero) - fundo;
-  // A altitude equivalente do piso: a inversa exata de `kmDeMetros`, para os
-  // estratos continuarem espaçados corretamente na parede.
-  const pisoM = minimoM - (fundo / exagero) * 1000;
+  // SEM EXAGERO — ver `profundidadeM` e a nota de E5.2 em `malhaDoTerreno`.
+  // A altitude do piso é um número de metros como qualquer outro, e o `y` sai
+  // dela pela mesma regra do resto do bloco.
+  const pisoM = minimoM - profundidadeM(maximoM - minimoM);
+  const pisoY = kmDeMetros(pisoM, 1);
 
   const pos: number[] = [];
   const alt: number[] = [];

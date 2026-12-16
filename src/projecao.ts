@@ -95,8 +95,18 @@ export interface Vista {
 
 /** Mundo inteiro na vertical. Abaixo disto não faz sentido afastar mais. */
 export const ALTURA_MAX = 180;
-/** ~200 km de norte a sul. Além disso a imagem do GIBS não tem o que mostrar. */
-export const ALTURA_MIN = 1.8;
+/**
+ * ~900 m de norte a sul. (27/09/2026)
+ *
+ * Era 0,05° (~5,5 km): abaixo disso a imagem Sentinel-2 (~10 m) só ampliaria
+ * pixel, e era esse o raciocínio. O que mudou foram as ESTRADAS do
+ * OpenStreetMap (src/estradas.ts): linha vetorial não tem pixel, e o pedido
+ * era "ver de perto estradas". A 0,008° numa tela de 900 px a imagem fica
+ * ~6x ampliada -- macia, e honestamente macia -- com a malha viária nítida
+ * por cima. Mais perto que isso a estrada do nível 14 do OSM já foi
+ * simplificada no tile e começaria a mostrar os próprios segmentos.
+ */
+export const ALTURA_MIN = 0.008;
 
 export function travarVista(v: Vista, aspecto: number): Vista {
   const alturaGraus = Math.min(ALTURA_MAX, Math.max(ALTURA_MIN, v.alturaGraus));
@@ -210,6 +220,42 @@ export function janelaDaVista(v: Vista, aspecto: number): Janela {
   const oeste = (enrolarLng(v.lng - gw / 2) + 180) / 360;
   // y global cresce para o SUL: o topo da vista é a menor coordenada
   const norte = (90 - v.lat - gh / 2) / 180;
+
+  return {
+    x: ((oeste % 1) + 1) % 1,
+    y: Math.max(0, Math.min(1 - gh / 180, norte)),
+    w: gw / 360,
+    h: gh / 180,
+  };
+}
+
+/**
+ * A MESMA JANELA, a partir da calota que a camera enxerga no GLOBO.
+ *
+ * O mapa plano ganhou a janela de simulacao em 22/09/2026 e o globo ficou de
+ * fora -- o comentario de setJanela ainda diz "o mundo inteiro, que e o que o
+ * globo usa". O preco apareceu na captura de 23/09/2026 a 0,35 raio: a textura
+ * de rastro cobre 360x180 graus e a vista cobre ~13, entao cada texel e
+ * ampliado ~28 vezes e a particula vira um retangulo azul do tamanho de uma
+ * cidade. A imagem Sentinel-2 que se foi buscar ficava embaixo disso.
+ *
+ * Nao da para reusar janelaDaVista aqui: no plano a vista e um retangulo em
+ * grau, no globo e uma calota -- a curvatura encurta a altura e os meridianos
+ * convergem com a latitude. Quem faz essa conta e calotaVisivel; esta funcao
+ * so traduz o resultado dela para UV global, com a MESMA folga de borda.
+ */
+export function janelaDaCalota(
+  latSul: number, latNorte: number, lngCentro: number, larguraGraus: number,
+  folga = FOLGA,
+): Janela {
+  const gw = Math.min(360, larguraGraus * folga);
+  const gh = Math.min(180, (latNorte - latSul) * folga);
+
+  if (gw >= 359 && gh >= 179) return { x: 0, y: 0, w: 1, h: 1 };
+
+  const latC = (latSul + latNorte) / 2;
+  const oeste = (enrolarLng(lngCentro - gw / 2) + 180) / 360;
+  const norte = (90 - latC - gh / 2) / 180;
 
   return {
     x: ((oeste % 1) + 1) % 1,

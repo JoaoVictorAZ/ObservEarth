@@ -27,6 +27,18 @@ export const PROVIDERS = {
     freeMinute: 500,
     note: "Exige MAP_KEY gratuita. Limite por janela de 10 minutos.",
   },
+  "noaa-nhc": {
+    label: "NOAA / National Hurricane Center",
+    free: 4000,           // sem teto publicado; teto conservador proprio
+    share: 0.25,          // -> 1.000
+    note: "Sem chave. Tempestades ativas do Atlantico e Pacifico Leste. Cache de 15 min: os avisos saem de 3 em 3 horas.",
+  },
+  "eox-s2cloudless": {
+    label: "EOX Sentinel-2 cloudless",
+    free: 40000,          // sem teto publicado; uso justo, nao comercial
+    share: 0.25,          // -> 10.000 tiles/dia
+    note: "Sem chave. Mosaico Sentinel-2 sem nuvens, 10 m. CC BY-NC-SA 4.0: uso nao comercial, atribuicao exigida. Cache de 30 dias: o mosaico anual nao muda.",
+  },
   "mapzen-terrain": {
     label: "Mapzen Terrain Tiles (AWS Open Data)",
     free: 40000,          // sem teto publicado; teto conservador proprio
@@ -47,6 +59,15 @@ export const PROVIDERS = {
       "Sem chave. Feed RSS de avisos meteorologicos. O canal declara dominio " +
       "publico com reproducao permitida mediante citacao da fonte. Cache de " +
       "10 min: aviso e a unica camada em que estar velho e problema de seguranca.",
+  },
+  openfreemap: {
+    label: "OpenFreeMap (tiles vetoriais do OpenStreetMap)",
+    free: 40000,          // sem teto publicado ("sem limite"); teto conservador proprio
+    share: 0.25,          // -> 10.000 tiles/dia
+    note:
+      "Sem chave. Estradas do OpenStreetMap (camada transportation do " +
+      "OpenMapTiles). ODbL: atribuicao exigida. Em disco para sempre por " +
+      "versao do planeta: cada tile e baixado uma vez.",
   },
   "noaa-cpc": {
     label: "NOAA Climate Prediction Center",

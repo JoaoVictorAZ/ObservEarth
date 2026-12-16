@@ -1,4 +1,5 @@
 import { gzipSync } from "node:zlib";
+import { lerNaturalEarth, arquivoDe } from "./naturalEarth.js";
 
 const CDN = "https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@master/geojson";
 const SRC = {
@@ -70,11 +71,10 @@ function prop(o, ...keys) {
 
 const mem = { countries: null, states: null, places: null, boundaries: null, labels: null };
 
+// Disco, validação do corpo e espelho: ver server/naturalEarth.js.
 async function load(kind) {
   if (mem[kind]) return mem[kind];
-  const r = await fetch(SRC[kind], { signal: AbortSignal.timeout(45000) });
-  if (!r.ok) throw new Error(`Natural Earth ${kind} HTTP ${r.status}`);
-  mem[kind] = await r.json();
+  mem[kind] = await lerNaturalEarth((u, o) => fetch(u, o), arquivoDe(SRC[kind]));
   return mem[kind];
 }
 

@@ -167,10 +167,33 @@ export interface MotorGeo {
   setCurrents(grid: WindGrid | null): void;
   setCurrentsVisible(on: boolean): void;
 
+  /**
+   * A CAMADA DE AREA: conservacao, terra indigena, uso e cobertura do solo.
+   *
+   * Obrigatoria nos dois motores, e nao opcional: o tile e o MESMO arquivo
+   * binario (/api/areas), e no mapa plano o triangulo e ainda mais correto que
+   * no globo -- la nao existe corda afundando. Ver src/areasGlobo.ts.
+   */
+  setAreas(on: boolean): void;
+
+  /**
+   * AS REFERÊNCIAS DO MAPA, uma a uma (costa, países, estados, cidades, vias,
+   * classes de área). A tabela é a mesma nos dois motores: src/referencias.ts.
+   */
+  setReferencias(e: import("./referencias").EstadoDeReferencias): void;
+
   setIsobars(data: IsobarSet | null): void;
   setIsobarsVisible(on: boolean): void;
 
   setQuakes(list: Quake[]): void;
+  /** ciclones tropicais ativos (NHC); os dois motores desenham o mesmo glifo */
+  setCiclones?(list: unknown[]): void;
+  /** estações de superfície; existia só no globo até 23/09/2026 */
+  setEstacoes?(list: unknown[]): void;
+  /** extremos do campo: pinos na malha 3D, marcadores no mapa plano */
+  setExtremos?(pontos: unknown[]): void;
+  /** sobreposição térmica: a mesma camada de imagem nos dois motores */
+  setThermalOverlay?(on: boolean, date: Date): void;
   setFires(list: Fire[]): void;
   setOpenAQ(list: unknown[]): void;
   setHospitals(list: unknown[]): void;

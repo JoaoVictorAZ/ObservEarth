@@ -42,6 +42,49 @@ export function pesoPorVelocidade(vNormalizada: number): number {
   return PESO_MINIMO + (1 - PESO_MINIMO) * suave(0.05, 0.55, vNormalizada);
 }
 
+// -----------------------------------------------------------------------------
+// ATE ONDE O CAMPO AINDA TEM O QUE DIZER
+// -----------------------------------------------------------------------------
+// O rastro continuava com a mesma forca em qualquer zoom. A 10 m/px, sobre a
+// imagem Sentinel-2, ele desenhava riscos com detalhe que o dado nao tem: o
+// GFS entrega 0,25 grau, ou seja ~27 km de celula. Tudo abaixo disso e a
+// interpolacao inventando, e inventando POR CIMA da unica camada do aplicativo
+// que de fato enxerga 10 m.
+//
+// O limite nao e de gosto, e de amostragem. Uma estrutura precisa de DUAS
+// celulas para existir (Nyquist): com menos de duas celulas atravessando a
+// tela inteira, o que se ve e um gradiente de uma interpolacao so -- zero
+// informacao. E para ler um CAMPO, e nao uma seta, e preciso algumas
+// estruturas: oito celulas dao quatro, o minimo em que ainda se reconhece um
+// padrao. Entre esses dois pontos o vento se apaga.
+//
+// Para o GFS 0,25 grau isso cai em 2,0 grau de vista (comeca a apagar) e
+// 0,5 grau (apagado). Medido com calotaVisivel a fov 50 e aspecto 16/10: sao
+// as altitudes 0,0213 e 0,0054 do globe.gl. Ver test/vento-janela.mjs.
+//
+// Isto NAO e o conserto do retangulo azul da captura de 23/09/2026: aquilo
+// acontecia a 0,35 raio, onde a vista tem 37 graus e 150 celulas de grade --
+// o campo ali ainda tem tudo a dizer, quem estava errada era a resolucao da
+// textura de rastro. Ver janelaDaCalota em src/projecao.ts.
+
+/** Estruturas por celula de grade abaixo das quais nao ha o que mostrar. */
+export const CELULAS_MINIMAS = 2;
+/** E acima das quais o campo aparece inteiro. */
+export const CELULAS_CHEIAS = 8;
+
+/**
+ * Quanto do vento sobrevive a este zoom, de 0 a 1.
+ *
+ * `nx` e a largura da grade recebida -- LIDA do campo, nao suposta: quando o
+ * servidor cai para o recuo de 3 graus a grade tem 120 colunas, e o limite
+ * precisa subir junto.
+ */
+export function fatorDeResolucao(larguraGraus: number, nx: number): number {
+  if (!(nx > 0) || !(larguraGraus > 0)) return 1;
+  const celulas = larguraGraus / (360 / nx);
+  return suave(CELULAS_MINIMAS, CELULAS_CHEIAS, celulas);
+}
+
 /**
  * Quantos quadros um rastro sobrevive, dado o fator de decaimento por quadro.
  *

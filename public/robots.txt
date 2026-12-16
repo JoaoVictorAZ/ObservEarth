@@ -1,0 +1,25 @@
+# ObservEarth — observação da Terra
+#
+# ESTE ARQUIVO EXISTE PARA NÃO SER O index.html. (15/10/2026)
+#
+# Sem ele, qualquer pedido a /robots.txt cai na rota coringa do aplicativo de
+# página única e recebe HTML. Quem lê espera regras e encontra "<!doctype
+# html>": o Lighthouse reportou "robots.txt não é válido, 18 erros", e os 18
+# eram as linhas do index.html.
+
+User-agent: *
+Allow: /
+
+# As rotas de dado não são páginas: servem binário e JSON para a tela, mudam a
+# cada ciclo de modelo e custam cota de provedor externo quando não estão em
+# cache. Não há o que indexar, e rastrear aqui gasta por nada.
+Disallow: /api/
+
+# As páginas de sonda são bancada de teste do terreno, não conteúdo.
+Disallow: /terrain-baseline.html
+Disallow: /terrain-contract-probe.html
+Disallow: /terrain-pipeline-probe.html
+Disallow: /terrain-resources-probe.html
+Disallow: /terrain-streaming-probe.html
+Disallow: /terrain-analise-probe.html
+Disallow: /terrain-escala-probe.html

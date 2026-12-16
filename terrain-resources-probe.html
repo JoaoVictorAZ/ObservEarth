@@ -1,0 +1,8 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ObservEarth — recursos E3</title>
+<style>body{font:15px system-ui;background:#101820;color:#e8f2ff;margin:24px}button,a{margin:4px;padding:9px}button{cursor:pointer}a{color:#9bd8ff}#scene{width:min(960px,100%);height:520px;border:1px solid #345}pre{white-space:pre-wrap;max-height:360px;overflow:auto}#status{min-height:26px}</style>
+<h1>Terreno · etapa 3</h1><p>Caches e uploads graduais. O terreno só aparece depois que os recursos de GPU estão prontos.</p>
+<button id="run">Executar verificação E3</button><button id="interact">Testar interação: 0</button><button id="export">Exportar relatório JSON</button>
+<p><a href="/terrain-resources-probe.html?terrainDiagnostics=1&terrainPath=worker">Orçamento padrão</a><a href="/terrain-resources-probe.html?terrainDiagnostics=1&terrainPath=worker&terrainBudget=low">Simular baixa memória</a><a href="/?terrainPath=worker">Aplicação principal</a></p>
+<p id="status">Aguardando.</p><div id="scene"></div><pre id="live"></pre><pre id="result">Relatório ainda não gerado.</pre>
+<script type="module" src="/src/diagnostics/terrainResourcesProbe.ts"></script></html>

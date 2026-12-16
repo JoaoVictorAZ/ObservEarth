@@ -1,0 +1,30 @@
+ObservEarth — Notebook de fogo e variabilidade climática
+========================================================
+
+Arquivo principal: ObservEarth_Fogo_Clima.ipynb
+
+O notebook contém snapshots incorporados de MapBiomas Fogo e NOAA ONI,
+verificação SHA-256, diagnóstico, estatísticas, três figuras, junção temporal,
+comparação de alternativas e exportação dos CSVs preparados.
+
+Foi executado localmente com Python 3.13.3. As 11 células de código foram
+executadas e as saídas não contêm erros. A execução no Google Colab ainda deve
+ser conferida pelo estudante. O notebook não precisa de credenciais nem de
+arquivos locais para carregar os snapshots.
+
+Antes da entrega acadêmica
+- Conferir se as bases atendem à regra da disciplina sobre bases usadas nas aulas.
+- Preencher autoria e matrícula.
+- Elaborar as interpretações de cada figura e tabela, as validações das decisões
+  e as respostas e conclusões com evidências das saídas. O enunciado reserva
+  essas atividades ao aluno.
+- Substituir as orientações de preenchimento por texto próprio e revisar a
+  declaração de uso de IA.
+- Abrir no Colab, executar tudo e verificar as permissões de leitura e escrita
+  exigidas. Publicar a versão final e os links conforme o enunciado.
+
+Os scripts de geração e execução são auxiliares. Regenerar o notebook substitui
+a versão existente e suas saídas. Preserve eventuais edições do estudante.
+
+Os pilotos de extremos meteorológicos e ciclones permanecem em
+../etapa2/LEIA-ME.txt como possibilidades futuras.

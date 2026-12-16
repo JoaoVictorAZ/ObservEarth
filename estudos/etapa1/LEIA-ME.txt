@@ -1,0 +1,183 @@
+ObservEarth — Etapa 1: fontes, amostras e perguntas
+==================================================
+
+Inventário preparado em dezembro de 2026. As perguntas são propostas para o aluno
+avaliar com as saídas reais. Nenhuma relação causal ou conclusão foi estabelecida.
+Os arquivos desta pasta são amostras de pesquisa e ainda não constituem o MVP.
+
+1. Dados efetivamente disponíveis
+---------------------------------
+dados/inmet_2024/ contém os CSVs originais das estações A001 (Brasília), A101
+(Manaus) e A807 (Curitiba), retirados do ZIP local data/bronze/2024.zip. Os bytes
+foram preservados. A seleção é intencional, sem representatividade nacional.
+O manifesto registra nomes, origem e SHA-256. A fonte é o INMET:
+https://portal.inmet.gov.br/dadoshistoricos
+https://portal.inmet.gov.br/uploads/dadoshistoricos/2024.zip
+O portal é público, mas não identificamos licença explícita para esses CSVs.
+Confirmar condições de redistribuição antes de publicar o repositório.
+
+dados/fontes_publicas/ contém os downloads diretos abaixo, com URL, horário UTC,
+tamanho e SHA-256 no manifesto. Os catálogos podem ser revisados pelo provedor.
+
+- usgs_m5_jan2024.csv: consulta USGS ComCat, magnitude mínima 5, de 01/01 a
+  01/02/2024, ordenada por tempo. São 133 registros na cópia obtida. Cada linha
+  representa um evento catalogado. Documentação e parâmetros:
+  https://earthquake.usgs.gov/fdsnws/event/1/
+  Tipos de magnitude e incertezas podem variar entre eventos.
+- noaa_oni.txt: série ONI publicada pelo NOAA CPC, 922 linhas de dados na cópia.
+  Cada linha representa um trimestre móvel e seu ano de referência.
+  https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt
+  https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso/oni/v5/
+  O arquivo ASCII não identifica a versão no cabeçalho. Confirmar a versão
+  metodológica antes da análise. Trimestres se sobrepõem e valores recentes podem mudar.
+- ibtracs_sa_v04r01.csv: trajetórias NOAA IBTrACS do Atlântico Sul, versão 4r01.
+  Cada linha é uma posição temporal de um sistema, não uma tempestade única.
+  https://www.ncei.noaa.gov/products/international-best-track-archive?name=ib-v4-access
+  DOI 10.25921/82ty-9e16. Ler a segunda linha de unidades ao carregar o CSV.
+  Observar lacunas e diferenças entre agências; citar a fonte conforme o portal.
+
+Os manifestos permitem verificar integridade. Os scripts de coleta usam a
+biblioteca padrão do Python. A coleta pública preserva arquivos já existentes
+quando seus hashes conferem. Para uma nova versão, use outra pasta de trabalho
+e registre a data, evitando substituir a evidência original.
+
+Na raiz do projeto, para repetir a extração local:
+  python estudos/etapa1/extrair_inmet.py --zip data/bronze/2024.zip
+Para consultar fontes públicas e conferir cópias existentes:
+  python estudos/etapa1/coletar_amostras.py
+
+MapBiomas Fogo, coleção 5.1: dados/mapbiomas_fogo/ contém a planilha original
+de biomas extraída do ZIP público e um CSV derivado com 2.952 linhas. O CSV
+organiza bioma, geocódigo, mês, ano e área queimada em hectares. A planilha
+é .xlsm e não é necessário habilitar macros. Os manifestos registram hashes
+e a transformação. A fonte informa CC BY 4.0 com atribuição.
+https://brasil.mapbiomas.org/iniciativas-e-produtos/fogo/mapeamento-anual/mensal/
+Para coletar em uma cópia de trabalho sem a pasta de dados já existente:
+  python estudos/etapa1/coletar_mapbiomas.py
+Para converter a planilha, instalar openpyxl 3.1.5 e executar:
+  python estudos/etapa1/converter_mapbiomas.py
+O conversor lê valores armazenados sem executar macros. A coleta baixa o ZIP
+completo temporariamente e guarda apenas o membro de biomas.
+O coletor MapBiomas requer Python 3.11 ou superior.
+
+2. Catálogo de fontes candidatas
+--------------------------------
+INMET | Tempo e clima no Brasil | CSV horário em ZIP anual, dados locais acima.
+Perguntas: como varia a cobertura entre estações e meses? Quanto a exigência de
+horas válidas altera a quantidade de dias utilizáveis? Separar ausência de zero,
+validar UTC e distinguir extremos horários de leituras instantâneas.
+
+MapBiomas Cobertura e Uso da Terra | Florestas e ecologia | Estatísticas por área
+e mapas anuais. https://brasil.mapbiomas.org/downloads/
+Perguntas: como muda a área de vegetação nativa por município? Quais classes
+substituem a cobertura anterior, se houver dados de transição? Fixar coleção e
+legenda. Portal informa CC BY 4.0. Ainda sem arquivo local.
+
+MapBiomas Fogo | Área queimada | Produtos anuais e mensais, conforme coleção.
+https://brasil.mapbiomas.org/iniciativas-e-produtos/fogo/mapeamento-anual/mensal/
+Perguntas: como varia a área queimada mensal entre biomas? Como ela se associa
+à chuva em recorte com cobertura compatível? Usar hectares e proporção da área
+do bioma. Área queimada difere de número de focos. CSV de biomas local.
+
+INPE TerraBrasilis PRODES e DETER | Desmatamento | Dados geográficos e taxas.
+https://terrabrasilis.dpi.inpe.br/faq/
+Perguntas: como varia a taxa anual PRODES entre recortes comparáveis? Onde se
+concentram alertas DETER no período? Os produtos têm finalidades distintas;
+alertas não substituem a taxa anual. Verificar metodologia e termos por produto.
+
+NASA FIRMS | Focos de calor | Arquivos históricos MODIS e VIIRS.
+https://firms.modaps.eosdis.nasa.gov/active_fire/
+https://firms2.modaps.eosdis.nasa.gov/download/
+Perguntas: como varia a contagem de detecções por mês com um único sensor?
+Não interpretar detecções como área queimada ou incêndios independentes.
+Verificar exigências de acesso ao recorte e citar o produto. Ainda sem arquivo local.
+
+NOAA CPC ONI | Variabilidade ENSO | Série textual já obtida.
+https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso/
+Perguntas: como associar fases do ENSO a diferenças de chuva regional?
+Compatibilizar meses e trimestres móveis, documentar índice e versão. A página
+NOAA mais recente informa uso de RONI no monitoramento oficial. Verificar antes
+de chamar ONI de índice operacional atual.
+
+Copernicus ERA5 | Reanálise climática | Dados horários, CSV/NetCDF em produtos
+selecionados. https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels-timeseries
+Perguntas: qual diferença entre temperatura de reanálise e estação em horários
+compatíveis? Considerar altitude, grade e representatividade. CDS pode exigir
+conta e aceite da licença. Ainda sem arquivo local.
+
+Copernicus C3S | Previsão sazonal | Conjuntos probabilísticos e reforecasts.
+https://climate.copernicus.eu/how-read-c3s-seasonal-forecasts
+https://cds.climate.copernicus.eu/datasets/seasonal-postprocessed-single-levels
+Perguntas: previsões de tercis superam a climatologia em dados retrospectivos?
+Separar inicialização e validade, avaliar por antecedência e usar referência
+adequada. Acesso CDS pode exigir conta. Ainda sem arquivo local.
+
+WorldClim CMIP6 | Mudança climática futura | Projeções reduzidas de escala.
+https://www.worldclim.org/data/cmip6_all/cmip6climate.html
+Perguntas: como variam projeções de temperatura entre cenários e modelos?
+São projeções condicionais a cenários. Conferir licença e período de referência.
+Ainda sem arquivo local.
+
+GBIF | Biodiversidade | Ocorrências de espécies com licenças por registro.
+https://techdocs.gbif.org/en/data-use/download-formats
+https://www.gbif.org/citation-guidelines
+Perguntas: como varia o esforço de registro por região e período? Ocorrências
+dependem do esforço amostral e não equivalem à abundância. Citar DOI do download
+e respeitar licenças. Downloads podem exigir conta. Ainda sem arquivo local.
+
+ANA HidroWeb | Hidrologia | Níveis, vazões e chuvas de estações.
+https://www.snirh.gov.br/hidroweb/serieshistoricas
+Perguntas: como a vazão varia após períodos chuvosos em uma bacia? Considerar
+defasagem, operação de reservatórios e qualidade. API automatizada tem processo
+de acesso próprio. https://www.snirh.gov.br/hidroweb/acesso-api
+Ainda sem arquivo local.
+
+USGS ComCat | Terremotos | Catálogo consultável, amostra local disponível.
+https://earthquake.usgs.gov/fdsnws/event/1/
+Perguntas: como se distribuem magnitude e profundidade por região? Controlar
+completude e tipo de magnitude. Previsão determinística de terremotos não está
+disponível. https://www.usgs.gov/faqs/can-you-predict-earthquakes
+
+Smithsonian GVP | Vulcões | Catálogo Volcanoes of the World.
+https://volcano.si.edu/gvp_votw.cfm
+https://volcano.si.edu/search_volcano.cfm
+Perguntas: como variam os tipos de erupção documentados por região? Considerar
+lacunas históricas e termos do catálogo. Ainda sem arquivo local.
+
+NOAA IBTrACS | Ciclones tropicais | Trajetórias, amostra do Atlântico Sul local.
+https://www.ncei.noaa.gov/products/international-best-track-archive
+Perguntas: como variam trajetórias e intensidade dos sistemas no período com
+cobertura comparável? Contar identificadores de sistemas, não linhas. Para
+furacões do Atlântico Norte usar o recorte NA e documentar medidas de vento.
+
+3. Propostas de investigação
+----------------------------
+A. Cobertura de observações e extremos (menor custo)
+H1: Como varia a proporção de horas válidas por estação e mês?
+H2: Como muda a frequência de dias extremos ao exigir 18 ou 22 horas válidas?
+Comparar as duas regras sobre os mesmos registros. Definir extremo e período
+de referência antes de calcular. A amostra de 2024 é piloto, insuficiente para
+inferir mudança climática. Para uma referência histórica, ampliar os anos.
+
+B. ENSO e área queimada (dados disponíveis para piloto)
+H1: Como varia a área queimada mensal entre biomas no período 2010–2024?
+H2: Dentro do mesmo mês do ano, como varia a área queimada entre faixas do ONI?
+Relacionar mês central do trimestre móvel e ano, registrar regra de classificação
+e quantidade de observações por grupo. Considerar diferenças de área dos biomas,
+sazonalidade e autocorrelação. Associação não demonstra causalidade.
+Extensão futura: investigar chuva e área queimada com estações INMET localizadas
+no bioma, cobrindo o período e documentando a representatividade espacial.
+
+C. Qualidade de previsões sazonais (maior exigência de dados)
+H1: Qual a habilidade dos reforecasts frente à climatologia por antecedência?
+H2: Em quais regiões a habilidade muda segundo o período do ano?
+Requer previsões retrospectivas, observações de referência e avaliação fora da
+amostra. Confirmar acesso aos dados antes de escolher como entrega principal.
+
+4. Próxima decisão
+------------------
+Recomenda-se avaliar B como piloto com os dados locais e manter A como alternativa
+de baixo risco. Antes de fixar a base, conferir a lista de bases usadas nas aulas,
+as condições de uso e a possibilidade de acesso no Colab. No notebook, o aluno
+deve produzir as próprias interpretações e conclusões a partir das saídas,
+conforme o enunciado. O apoio técnico pode incluir código, gráficos e validações.

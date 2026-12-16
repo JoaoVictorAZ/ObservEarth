@@ -38,13 +38,36 @@ const UPDATE_FRAG = /* glsl */ `
   uniform float uMix;
   uniform float uDt;
   uniform float uSpeed;
-  uniform float uTime;
+  uniform float uSemente;   // ruido do quadro, sempre em [0,1)
   uniform float uDrop;
   uniform vec4 uJanela;   // x0, y0, largura, altura — em UV GLOBAL
   varying vec2 vUv;
 
+  // HASH SEM SENO, E A SEMENTE NAO CRESCE. (25/09/2026)
+  //
+  // Relato: "quanto mais tempo a camada de vento fica aberta, mais juntas as
+  // particulas ficam, deixando lacunas de polo a polo em linhas". Medido, com
+  // o relogio da simulacao:
+  //
+  //     13 s -> pior coluna de longitude a 18% da media
+  //     134 s -> 52%      255 s -> 69%      617 s -> 134%
+  //
+  // A particula vive de 2,7 a 4,5 s e renasce em posicao sorteada, entao a
+  // distribuicao deveria achar o equilibrio em segundos e ficar la. O que
+  // mudava sem parar era a ENTRADA do sorteio: o relogio ia direto para dentro
+  // do hash, e aos 617 s o argumento do seno chegava a 4,6e5 radianos. Nessa
+  // faixa a reducao de argumento do seno na GPU perde precisao, o hash deixa
+  // de ser branco e vira padrao -- e um sorteio correlacionado de longitude e
+  // exatamente uma risca de polo a polo.
+  //
+  // Duas mudancas, cada uma suficiente sozinha, juntas por seguranca:
+  //   1. a semente e um numero em [0,1) trocado por quadro, entao o argumento
+  //      do hash fica limitado a ~131 para sempre;
+  //   2. o hash nao usa mais seno.
   float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
   }
 
   // As partículas continuam guardando posição em UV GLOBAL, mesmo quando a
@@ -127,7 +150,7 @@ const UPDATE_FRAG = /* glsl */ `
 
     age -= uDt * 0.22;
 
-    float r = hash(vUv * 51.7 + uTime);
+    float r = hash(vUv * 51.7 + uSemente * 61.0);
     bool dead = age <= 0.0
              || pos.y < 0.015 || pos.y > 0.985
              || spd < 0.05
@@ -143,8 +166,8 @@ const UPDATE_FRAG = /* glsl */ `
       float found = 0.0;
       for (int k = 0; k < 6; k++) {
         float fk = float(k);
-        float a1 = hash(vUv * 13.3 + uTime * 1.7 + fk * 7.1);
-        float a2 = hash(vUv * 71.9 - uTime * 0.9 + fk * 3.7);
+        float a1 = hash(vUv * 13.3 + uSemente * 29.0 + fk * 7.1);
+        float a2 = hash(vUv * 71.9 - uSemente * 41.0 + fk * 3.7);
 
         // No mundo inteiro o y vem de um arco-cosseno: sorteio uniforme em UV
         // amontoaria partículas nos polos, onde a projeção comprime a área.
@@ -161,9 +184,13 @@ const UPDATE_FRAG = /* glsl */ `
         }
       }
       pos = cand;
-      age = found > 0.5 ? (0.60 + hash(vUv + uTime * 2.3) * 0.40) : -1.0;
+      age = found > 0.5 ? (0.60 + hash(vUv + uSemente * 53.0) * 0.40) : -1.0;
     }
 
+    // saida: dado -- POSICAO em xy, velocidade normalizada em z e idade em w,
+    // escritos numa textura de float que o proprio simulador le no quadro
+    // seguinte. Converter isto para espaco de exibicao corromperia as
+    // coordenadas das particulas: elas nao sao cor, so' ocupam um alvo RGBA.
     gl_FragColor = vec4(pos, clamp(spd / ${SPEED_MAX}.0, 0.0, 1.0), age);
   }
 `;
@@ -173,7 +200,50 @@ const FADE_FRAG = /* glsl */ `
   precision highp float;
   uniform float uFade;
   void main() {
+    // saida: dado -- nao pinta nada: compoe um preto com alfa baixo POR CIMA
+    // do alvo de rastro, para o traco antigo desvanecer a cada quadro. O
+    // resultado fica numa textura intermediaria; quem a exibe e' o DRAW_FRAG,
+    // e a decisao de espaco de cor pertence a ele.
     gl_FragColor = vec4(0.0, 0.0, 0.0, uFade);
+  }
+`;
+
+// ------------------------------------------------------- mudar de janela --
+// O RASTRO NAO E APAGADO QUANDO A JANELA SE MOVE: ELE E REPROJETADO.
+//
+// Apagar era o comportamento original, e o motivo era bom: o rastro pertence a
+// uma regiao, e mante-lo cru arrastaria os riscos do lugar antigo por cima do
+// novo. So que o preco disso e a tela PISCAR a cada troca de janela -- e no
+// globo, girando, a troca acontece a cada poucos graus.
+//
+// Captura de 23/09/2026: arrastar o globo mostrava um reticulado regular
+// aparecendo e sumindo. E o rastro recem-apagado: sem traco acumulado, o que
+// sobra na tela sao as particulas soltas, e elas so viram escoamento depois de
+// dezenas de quadros.
+//
+// As duas janelas sao retangulos alinhados no MESMO espaco UV global, entao a
+// conversao e afim e cabe num passe de tela cheia: para cada texel da janela
+// nova, achar a coordenada global, converter para a janela antiga e amostrar.
+// O que estava fora da antiga nasce transparente -- e nasce transparente
+// mesmo, e nao preto, senao a borda nova entraria como sombra.
+//
+// A volta do mundo em x usa fract, a mesma regra do resto do arquivo: uma
+// janela sobre o antimeridiano vai de 0,9 a 0,1 passando por 1.
+const REMAPA_FRAG = /* glsl */ `
+  precision highp float;
+  uniform sampler2D uAntigo;
+  uniform vec4 uDe;     // janela antiga: x, y, largura, altura
+  uniform vec4 uPara;   // janela nova
+  varying vec2 vUv;
+  void main() {
+    // saida: dado -- copia texels de rastro ja compostos; quem decide espaco
+    // de cor e o DRAW_FRAG, que exibe esta textura.
+    float gx = fract(uPara.x + vUv.x * uPara.z);
+    float gy = uPara.y + vUv.y * uPara.w;
+    float ox = fract(gx - uDe.x + 1.0) / uDe.z;
+    float oy = (gy - uDe.y) / uDe.w;
+    if (ox > 1.0 || oy < 0.0 || oy > 1.0) { gl_FragColor = vec4(0.0); return; }
+    gl_FragColor = texture2D(uAntigo, vec2(ox, oy));
   }
 `;
 
@@ -259,6 +329,10 @@ const DRAW_FRAG = /* glsl */ `
     // 0,78 e não 0,95: com a trilha mais curta a densidade caiu, mas a
     // opacidade individual ainda lavava a superfície. O vento é uma camada
     // SOBRE o planeta, e camada que apaga o que está embaixo não é camada.
+    // saida: direta -- a funcao ramp monta a cor com literais escritos na tela,
+    // sem passar por sRGBparaLinear em lugar nenhum deste arquivo. Ela nunca
+    // foi ao espaco linear, entao nao ha volta a fazer: incluir o chunk aqui
+    // clarearia o vento indevidamente. Ver test/cor-saida.mjs.
     gl_FragColor = vec4(col, a * fade * peso * 0.78);
   }
 `;
@@ -271,6 +345,128 @@ const QUAD_VERT = /* glsl */ `
   }
 `;
 
+/**
+ * Quantas vezes a textura e mais fina que a grade.
+ *
+ * A grade nativa do GFS tem 1440 colunas e da 1; a fonte de recuo Open-Meteo
+ * tem 120 e da 8, que e onde a interpolacao existe para valer.
+ */
+export const fatorDeAmostragem = (nx: number) =>
+  Math.max(1, Math.min(8, Math.round(1440 / nx)));
+
+/**
+ * O CAMPO DE VENTO VIRA O BUFFER DA TEXTURA. Puro, para ser testavel sem GPU.
+ *
+ * DOIS CAMINHOS, E ELES DAO O MESMO RESULTADO QUANDO S = 1.
+ *
+ * `fx = (x + 0,5)/S - 0,5`. Com S = 1 isso e `x`, inteiro, e Catmull-Rom com
+ * t = 0 devolve
+ *
+ *     cr(p0, p1, p2, p3, 0) = 0,5 * 2 * p1 = p1
+ *
+ * -- exatamente a amostra de onde se partiu. O caminho bicubico estava fazendo
+ * 32 chamadas de `at` e 10 de `cr` por pixel, sobre 1.038.240 pixels, para
+ * copiar um numero: 33 milhoes de chamadas. Medido no perfil de abertura
+ * (tools/sonda-perfil.mjs): `at` 110 ms, `sample` 47 ms, `cr` 42 ms.
+ *
+ * `forcarBicubico` existe para o teste poder rodar os dois caminhos sobre o
+ * mesmo campo e exigir buffers identicos byte a byte. Sem isso a afirmacao
+ * "da no mesmo" seria so uma conta no comentario.
+ */
+export function campoParaBuffer(
+  field: WindField, opc: { forcarBicubico?: boolean } = {},
+): { buf: Uint16Array; ox: number; oy: number; pico: number } {
+  const { nx, ny, u, v } = field;
+  if (!nx || !ny || nx <= 0 || ny <= 0) {
+    throw new Error(`[windGPU] dimensões de campo inválidas: ${nx}x${ny}`);
+  }
+  if (!u || !v || u.length < nx * ny || v.length < nx * ny) {
+    throw new Error(`[windGPU] arrays u/v incompletos para ${nx}x${ny}`);
+  }
+
+  const S = fatorDeAmostragem(nx);
+  const ox = nx * S, oy = ny * S;
+  const buf = new Uint16Array(ox * oy * 4);
+  const h = THREE.DataUtils.toHalfFloat;
+  /** pico REAL antes de qualquer corte: distingue ciclone de GRIB quebrado */
+  let pico = 0;
+
+  if (S === 1 && !opc.forcarBicubico) {
+    const n = nx * ny;
+    for (let i0 = 0; i0 < n; i0++) {
+      const i = i0 * 4;
+      const ru = u[i0] ?? 0, rv = v[i0] ?? 0;
+      const mag = Math.hypot(ru, rv);
+      if (Number.isFinite(mag) && mag > pico) pico = mag;
+      // O `+ 0` NORMALIZA O ZERO NEGATIVO, e nao e supersticao: um campo
+      // pode trazer -0 (18 * sen(0) * cos(negativo), por exemplo), e o
+      // caminho bicubico o converte em +0 sozinho -- somar zero a -0 da
+      // +0. Sem isto os dois caminhos sairiam com bits diferentes em 29
+      // de 345.600 valores, e o teste de equivalencia nao poderia exigir
+      // igualdade byte a byte. O valor nao muda: -0 e +0 sao o mesmo
+      // numero para tudo que o shader faz.
+      buf[i] = h(Math.max(-TETO_FISICO, Math.min(TETO_FISICO, ru)) + 0);
+      buf[i + 1] = h(Math.max(-TETO_FISICO, Math.min(TETO_FISICO, rv)) + 0);
+      buf[i + 2] = h(field.valid ? (field.valid[i0] ? 1 : 0) : 1);
+      buf[i + 3] = h(1);
+    }
+    return { buf, ox, oy, pico };
+  }
+
+  const at = (arr: ArrayLike<number>, x: number, y: number) => {
+    const xi = ((x % nx) + nx) % nx;
+    const yi = y < 0 ? 0 : y >= ny ? ny - 1 : y;
+    return arr[yi * nx + xi] ?? 0;
+  };
+  const cr = (p0: number, p1: number, p2: number, p3: number, t: number) => {
+    const t2 = t * t, t3 = t2 * t;
+    return 0.5 * (
+      2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3
+    );
+  };
+  const sample = (arr: ArrayLike<number>, fx: number, fy: number) => {
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const tx = fx - x0, ty = fy - y0;
+    const c: number[] = [];
+    for (let j = -1; j <= 2; j++) {
+      c.push(cr(at(arr, x0 - 1, y0 + j), at(arr, x0, y0 + j), at(arr, x0 + 1, y0 + j), at(arr, x0 + 2, y0 + j), tx));
+    }
+    return cr(c[0], c[1], c[2], c[3], ty);
+  };
+
+  for (let y = 0; y < oy; y++) {
+    const fy = (y + 0.5) / S - 0.5;
+    for (let x = 0; x < ox; x++) {
+      const fx = (x + 0.5) / S - 0.5;
+      const i = (y * ox + x) * 4;
+
+      // O corte é pelo TETO FÍSICO, não pela referência de cor. Eram o mesmo
+      // número, e por isso o núcleo de um ciclone (67,8 m/s medidos em
+      // 29/07) era aplainado em 40 na ENTRADA — o gradiente da parede do olho
+      // desaparecia antes de chegar à tela. A cor continua saturando em 40;
+      // o dado não.
+      const ru = sample(u, fx, fy), rv = sample(v, fx, fy);
+      const mag = Math.hypot(ru, rv);
+      if (Number.isFinite(mag) && mag > pico) pico = mag;
+      buf[i] = h(Math.max(-TETO_FISICO, Math.min(TETO_FISICO, ru)));
+      buf[i + 1] = h(Math.max(-TETO_FISICO, Math.min(TETO_FISICO, rv)));
+
+      if (field.valid) {
+        const vx = Math.round(fx), vy = Math.round(fy);
+        buf[i + 2] = h(at(field.valid, vx, vy) ? 1 : 0);
+      } else {
+        buf[i + 2] = h(1);
+      }
+      buf[i + 3] = h(1);
+    }
+  }
+
+  return { buf, ox, oy, pico };
+}
+
 export class WindGPU {
   get texture(): THREE.Texture { return this.trail.texture; }
 
@@ -279,11 +475,14 @@ export class WindGPU {
   private count: number;
   private pos: THREE.WebGLRenderTarget[] = [];
   private trail!: THREE.WebGLRenderTarget;
+  /** alvo gemeo, para reprojetar o rastro sem ler e escrever o mesmo buffer */
+  private trailB!: THREE.WebGLRenderTarget;
   private cur = 0;
   private scene = new THREE.Scene();
   private camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private updateMat: THREE.ShaderMaterial;
   private fadeMat: THREE.ShaderMaterial;
+  private remapaMat: THREE.ShaderMaterial;
   private drawMat: THREE.ShaderMaterial;
   private quad: THREE.Mesh;
   private points: THREE.Points;
@@ -292,9 +491,20 @@ export class WindGPU {
   /** pico real do último campo, em m/s, antes do corte */
   lastPeakMs = 0;
   private clock = 0;
+  /** Semente do sorteio, em passos de um gerador congruente linear. */
+  private semente = 1;
   private disposed = false;
   private trailW = TRAIL_W;
   private trailH = TRAIL_H;
+  /**
+   * A posicao das particulas esta em float de 32 bits?
+   *
+   * Quando NAO esta, o passo de um quadro cai abaixo do menor valor
+   * representavel e o campo congela -- e a janela de simulacao PIORA isso,
+   * porque ela multiplica o passo pela largura da janela. Quem decide a janela
+   * precisa saber disto; ver globo/janelaVento.ts.
+   */
+  posicaoEmFloat = true;
   private fadeEvery = 1;
   private fadeTick = 0;
 
@@ -339,7 +549,7 @@ export class WindGPU {
         uMix: { value: 0 },
         uDt: { value: 0 },
         uSpeed: { value: this.speed },
-        uTime: { value: 0 },
+        uSemente: { value: 0 },
         uDrop: { value: 0.002 },
         uJanela: { value: new THREE.Vector4(0, 0, 1, 1) },
       },
@@ -358,6 +568,19 @@ export class WindGPU {
       blendSrc: THREE.ZeroFactor,
       blendDst: THREE.SrcAlphaFactor,
       blendEquation: THREE.AddEquation,
+    });
+
+    this.remapaMat = new THREE.ShaderMaterial({
+      vertexShader: QUAD_VERT,
+      fragmentShader: REMAPA_FRAG,
+      uniforms: {
+        uAntigo: { value: null },
+        uDe: { value: new THREE.Vector4(0, 0, 1, 1) },
+        uPara: { value: new THREE.Vector4(0, 0, 1, 1) },
+      },
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.NoBlending,
     });
 
     this.drawMat = new THREE.ShaderMaterial({
@@ -389,11 +612,41 @@ export class WindGPU {
     if (this.trailW <= 0 || this.trailH <= 0) {
       throw new Error(`[windGPU] trail dimensões inválidas: ${this.trailW}x${this.trailH}`);
     }
+    // POSICAO EM FLOAT DE 32 BITS, E ISTO E CORRECAO. (23/09/2026)
+    //
+    // A posicao vivia em half-float, que tem 10 bits de mantissa: perto de
+    // 0,35 o menor passo representavel e 2,44e-4. O deslocamento de UM QUADRO,
+    // com a velocidade padrao (0,12) e no MUNDO INTEIRO, e:
+    //
+    //     a 60 Hz   40 m/s -> 2,42e-4   (abaixo: nao anda)
+    //     a 20 Hz   40 m/s -> 7,27e-4   (acima: anda)
+    //
+    // Ou seja, nem o maximo da escala do campo se mexia a 60 Hz. O escoamento
+    // que se via no globo afastado existia porque o RENDERIZADOR ESTAVA LENTO
+    // -- e so o jato aparecia, que e exatamente o que as capturas mostravam:
+    // riscos onde o vento e forte, pontos parados no resto.
+    //
+    // Com a janela de simulacao (janelaDaCalota) o passo ainda e multiplicado
+    // pela largura da janela -- 0,031 a 0,1 raio -- e cai para 2,23e-5 no
+    // melhor caso, 11 vezes abaixo do representavel. Captura de 23/09 sobre o
+    // Atlantico: reticulado regular de pontos, zero rastro.
+    //
+    // Em float de 32 bits o menor passo perto de 0,35 e 3,0e-8. O PIOR caso
+    // (brisa de 2 m/s, janela mais fechada, quadro de 60 Hz) sobra 12x, e a
+    // taxa de quadros deixa de decidir se o vento existe. Ver
+    // test/vento-janela.mjs.
+    //
+    // O recuo para half-float continua existindo para quem nao tiver a
+    // extensao, e ai o campo volta a congelar -- por isso ele e REGISTRADO em
+    // vez de silencioso.
+    const podeFloat = this.renderer.extensions.has("EXT_color_buffer_float");
+    this.posicaoEmFloat = podeFloat;
+    if (!podeFloat) console.warn("[windGPU] sem EXT_color_buffer_float: posicao em half-float, o vento fraco congela");
     const rtOpts: THREE.RenderTargetOptions = {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
       format: THREE.RGBAFormat,
-      type: THREE.HalfFloatType,
+      type: podeFloat ? THREE.FloatType : THREE.HalfFloatType,
       depthBuffer: false,
       stencilBuffer: false,
       generateMipmaps: false,
@@ -415,6 +668,9 @@ export class WindGPU {
     this.trail = new THREE.WebGLRenderTarget(this.trailW, this.trailH, trailOpts);
     this.trail.texture.wrapS = THREE.RepeatWrapping;
     this.trail.texture.wrapT = THREE.ClampToEdgeWrapping;
+    this.trailB = new THREE.WebGLRenderTarget(this.trailW, this.trailH, trailOpts);
+    this.trailB.texture.wrapS = THREE.RepeatWrapping;
+    this.trailB.texture.wrapT = THREE.ClampToEdgeWrapping;
     this.drawMat.uniforms.uScale.value = this.trailW / 1024;
 
     const refs = new Float32Array(this.count * 2);
@@ -455,9 +711,32 @@ export class WindGPU {
       this.renderer.setRenderTarget(rt);
       this.renderer.render(s, this.camera);
     }
-    this.renderer.setRenderTarget(this.trail);
+    // OS DOIS ALVOS DE RASTRO, e nao so o ativo.
+    //
+    // Um render target recem-criado contem MEMORIA NAO INICIALIZADA -- na
+    // pratica, sobras do que a GPU tinha ali. Deixar o gemeo sujo e apostar
+    // que a reprojecao sempre escreve cada texel antes de alguem ler; e ela
+    // escreve, mas a aposta nao se paga em nada e o sintoma seria blocos
+    // retangulares aparecendo do nada.
+    //
+    // `resize` (troca de degrau de qualidade) recria os dois e chama isto --
+    // e troca de degrau acontece justamente quando o quadro fica pesado, que
+    // e quando a pessoa esta arrastando o globo.
+    const corAnterior = new THREE.Color();
+    this.renderer.getClearColor(corAnterior);
+    const alfaAnterior = this.renderer.getClearAlpha();
     this.renderer.setClearColor(0x000000, 0);
-    this.renderer.clear(true, false, false);
+    for (const rt of [this.trail, this.trailB]) {
+      this.renderer.setRenderTarget(rt);
+      this.renderer.clear(true, false, false);
+    }
+    // E A COR DE LIMPEZA VOLTA AO QUE ERA.
+    //
+    // `limparRastro` sempre restaurou; `seed` nunca. Como ela roda na criacao
+    // e a cada troca de degrau, o renderizador ficava com preto transparente
+    // como cor de limpeza -- herdada por quem desenhasse depois sem definir a
+    // sua.
+    this.renderer.setClearColor(corAnterior, alfaAnterior);
     this.renderer.setRenderTarget(prev);
 
     tex.dispose();
@@ -488,9 +767,39 @@ export class WindGPU {
     const atual = this.updateMat.uniforms.uJanela.value as THREE.Vector4;
     if (atual.x === oeste && atual.y === sul && atual.z === largura && atual.w === altura) return;
 
+    const antiga = new THREE.Vector4(atual.x, atual.y, atual.z, atual.w);
     atual.set(oeste, sul, largura, altura);
     (this.drawMat.uniforms.uJanela.value as THREE.Vector4).set(oeste, sul, largura, altura);
-    this.limparRastro();
+    this.reprojetarRastro(antiga, atual);
+  }
+
+  /**
+   * Leva o rastro acumulado da janela antiga para a nova.
+   *
+   * Substituiu `limparRastro` nesta transicao. Ver a nota do REMAPA_FRAG: o
+   * apagamento era o que fazia a tela piscar a cada giro do globo, e o que
+   * deixava na tela o reticulado de particulas sem traco.
+   */
+  private reprojetarRastro(de: THREE.Vector4, para: THREE.Vector4) {
+    const prevRT = this.renderer.getRenderTarget();
+    const prevAuto = this.renderer.autoClear;
+    this.renderer.autoClear = false;
+
+    this.remapaMat.uniforms.uAntigo.value = this.trail.texture;
+    (this.remapaMat.uniforms.uDe.value as THREE.Vector4).copy(de);
+    (this.remapaMat.uniforms.uPara.value as THREE.Vector4).copy(para);
+
+    this.quad.material = this.remapaMat;
+    this.scene.clear();
+    this.scene.add(this.quad);
+    this.renderer.setRenderTarget(this.trailB);
+    this.renderer.render(this.scene, this.camera);
+
+    // Troca os dois alvos: o reprojetado passa a ser o rastro.
+    const t = this.trail; this.trail = this.trailB; this.trailB = t;
+
+    this.renderer.autoClear = prevAuto;
+    this.renderer.setRenderTarget(prevRT);
   }
 
   /** Escala extra do ponto, para o motor encolher a partícula ao aproximar. */
@@ -498,7 +807,12 @@ export class WindGPU {
     this.drawMat.uniforms.uPonto.value = Math.max(0.2, Math.min(3, v));
   }
 
-  private limparRastro() {
+  /**
+   * Apaga o rastro. Sobrou para quando a GRADE muda -- campo novo, outra hora
+   * do modelo -- que e o unico caso em que o traco antigo descreve outro
+   * vento. Mudanca de JANELA nao apaga mais nada: ver reprojetarRastro.
+   */
+  limparRastro() {
     const prev = this.renderer.getRenderTarget();
     const cor = new THREE.Color();
     this.renderer.getClearColor(cor);
@@ -574,76 +888,15 @@ export class WindGPU {
   }
 
   private buildTexture(field: WindField): THREE.DataTexture {
-    const { nx, ny, u, v } = field;
-    if (!nx || !ny || nx <= 0 || ny <= 0) {
-      throw new Error(`[windGPU] dimensões de campo inválidas: ${nx}x${ny}`);
-    }
-    if (!u || !v || u.length < nx * ny || v.length < nx * ny) {
-      throw new Error(`[windGPU] arrays u/v incompletos para ${nx}x${ny}`);
-    }
+    const { buf, ox, oy, pico } = campoParaBuffer(field);
+    this.lastPeakMs = +pico.toFixed(1);
+    return this.texturaDoBuffer(buf, ox, oy);
+  }
 
-    const S = Math.max(1, Math.min(8, Math.round(1440 / nx)));
-    const ox = nx * S, oy = ny * S;
-
-    const at = (arr: ArrayLike<number>, x: number, y: number) => {
-      const xi = ((x % nx) + nx) % nx;
-      const yi = y < 0 ? 0 : y >= ny ? ny - 1 : y;
-      return arr[yi * nx + xi] ?? 0;
-    };
-    const cr = (p0: number, p1: number, p2: number, p3: number, t: number) => {
-      const t2 = t * t, t3 = t2 * t;
-      return 0.5 * (
-        2 * p1 +
-        (-p0 + p2) * t +
-        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-        (-p0 + 3 * p1 - 3 * p2 + p3) * t3
-      );
-    };
-    const sample = (arr: ArrayLike<number>, fx: number, fy: number) => {
-      const x0 = Math.floor(fx), y0 = Math.floor(fy);
-      const tx = fx - x0, ty = fy - y0;
-      const c: number[] = [];
-      for (let j = -1; j <= 2; j++) {
-        c.push(cr(at(arr, x0 - 1, y0 + j), at(arr, x0, y0 + j), at(arr, x0 + 1, y0 + j), at(arr, x0 + 2, y0 + j), tx));
-      }
-      return cr(c[0], c[1], c[2], c[3], ty);
-    };
-
-    /** pico REAL antes de qualquer corte: distingue ciclone de GRIB quebrado */
-    let picoBruto = 0;
-    const buf = new Uint16Array(ox * oy * 4);
-    const h = THREE.DataUtils.toHalfFloat;
-    for (let y = 0; y < oy; y++) {
-      const fy = (y + 0.5) / S - 0.5;
-      for (let x = 0; x < ox; x++) {
-        const fx = (x + 0.5) / S - 0.5;
-        const i = (y * ox + x) * 4;
-
-        // O corte é pelo TETO FÍSICO, não pela referência de cor. Eram o mesmo
-        // número, e por isso o núcleo de um ciclone (67,8 m/s medidos em
-        // 29/07) era aplainado em 40 na ENTRADA — o gradiente da parede do olho
-        // desaparecia antes de chegar à tela. A cor continua saturando em 40;
-        // o dado não.
-        const ru = sample(u, fx, fy), rv = sample(v, fx, fy);
-        const mag = Math.hypot(ru, rv);
-        if (Number.isFinite(mag) && mag > picoBruto) picoBruto = mag;
-        const uu = Math.max(-TETO_FISICO, Math.min(TETO_FISICO, ru));
-        const vv = Math.max(-TETO_FISICO, Math.min(TETO_FISICO, rv));
-        buf[i] = h(uu);
-        buf[i + 1] = h(vv);
-
-        if (field.valid) {
-          const vx = Math.round(fx), vy = Math.round(fy);
-          buf[i + 2] = h(at(field.valid, vx, vy) ? 1 : 0);
-        } else {
-          buf[i + 2] = h(1);
-        }
-        buf[i + 3] = h(1);
-      }
-    }
-
-    this.lastPeakMs = +picoBruto.toFixed(1);
-
+  /** A textura do campo, com os mesmos parametros nos dois caminhos de
+   *  buildTexture -- o rapido e o bicubico. Num lugar so para nao
+   *  divergirem: wrapS repetido e o que faz o antimeridiano fechar. */
+  private texturaDoBuffer(buf: Uint16Array, ox: number, oy: number): THREE.DataTexture {
     const tex = new THREE.DataTexture(buf, ox, oy, THREE.RGBAFormat, THREE.HalfFloatType);
     tex.magFilter = THREE.LinearFilter;
     tex.minFilter = THREE.LinearFilter;
@@ -666,6 +919,7 @@ export class WindGPU {
 
     for (const rt of this.pos) rt.dispose();
     this.trail?.dispose();
+    this.trailB?.dispose();
     this.points.geometry.dispose();
 
     this.size = size;
@@ -692,7 +946,10 @@ export class WindGPU {
     this.updateMat.uniforms.uState.value = this.pos[this.cur].texture;
     this.updateMat.uniforms.uDt.value = d;
     this.updateMat.uniforms.uSpeed.value = this.speed;
-    this.updateMat.uniforms.uTime.value = this.clock;
+    // A SEMENTE NAO E O RELOGIO: ver o comentario do hash. Um gerador
+    // congruente linear devolve um numero novo por quadro, sempre em [0,1).
+    this.semente = (this.semente * 1103515245 + 12345) % 2147483648;
+    this.updateMat.uniforms.uSemente.value = this.semente / 2147483648;
     this.quad.material = this.updateMat;
     this.scene.clear();
     this.scene.add(this.quad);
@@ -726,6 +983,7 @@ export class WindGPU {
     this.disposed = true;
     for (const rt of this.pos) rt.dispose();
     this.trail?.dispose();
+    this.trailB?.dispose();
     for (const tex of this.frameTex.values()) tex.dispose();
     this.frameTex.clear();
     this.windTex = null;

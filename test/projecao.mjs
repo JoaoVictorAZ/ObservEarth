@@ -83,7 +83,7 @@ console.log("\ncamera");
 
 ok("altura fica entre os limites", () => {
   assert.equal(travarVista({ lng: 0, lat: 0, alturaGraus: 5000 }, 1.7).alturaGraus, ALTURA_MAX);
-  assert.equal(travarVista({ lng: 0, lat: 0, alturaGraus: 0.01 }, 1.7).alturaGraus, ALTURA_MIN);
+  assert.equal(travarVista({ lng: 0, lat: 0, alturaGraus: 0.001 }, 1.7).alturaGraus, ALTURA_MIN);
 });
 
 ok("vendo o mundo inteiro o centro e o equador", () => {

@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ObservEarth — pipeline E2</title>
+<style>body{font:15px system-ui;background:#101820;color:#e8f2ff;margin:24px}button,select,a{margin:4px;padding:9px}a{color:#9bd8ff}#scene{width:min(960px,100%);height:520px;border:1px solid #345}pre{white-space:pre-wrap;max-height:420px;overflow:auto}#status{min-height:28px}button{cursor:pointer}</style>
+<h1>Terreno · etapa 2</h1>
+<p>O mesmo relevo, preparado em workers. Arraste a cena e use o botão de interação durante o carregamento.</p>
+<div><button id="run">Executar verificação E2</button><button id="interact">Testar interação: 0</button><button id="export">Exportar relatório JSON</button></div>
+<div><select id="scenario" aria-label="Região"></select><select id="quality" aria-label="Qualidade"><option value="medio">Médio</option><option value="detalhe">Detalhe</option><option value="leve">Leve</option></select><button id="show">Mostrar região</button><button id="close">Fechar terreno</button></div>
+<p><a href="/?terrainPath=worker">Aplicação com workers</a><a href="/terrain-pipeline-probe.html?terrainPath=legacy&terrainDiagnostics=1">Comparar legado</a><a href="/terrain-pipeline-probe.html?terrainPath=worker&terrainDiagnostics=1">Usar workers</a></p>
+<p id="status">Aguardando.</p><div id="scene"></div><pre id="queues"></pre><pre id="result">Relatório ainda não gerado.</pre>
+<script type="module" src="/src/diagnostics/terrainPipelineProbe.ts"></script></html>

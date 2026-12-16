@@ -119,6 +119,11 @@ export const OVERLAY_LAYERS: LayerEntry[] = [
   // onde se mede — e é por isso que ela não entra na régua.
   { id: "estacoes", label: "Estações do INMET", family: "ocorrencia", source: "INMET · rede automática" },
   { id: "relevo", label: "Relevo e batimetria", family: "estrutura", unit: "m", source: "Mapzen · SRTM/GEBCO" },
+  // A ÚNICA CAMADA DE ÁREA do aplicativo, e a primeira que afirma um LIMITE
+  // JURÍDICO em vez de uma medida: unidade de conservação, terra indígena, uso
+  // e cobertura do solo. Sem unidade, de propósito -- "protegido" é classe,
+  // não grandeza. Ver server/areas.js e src/areasBin.ts.
+  { id: "areas", label: "Áreas protegidas e uso do solo", family: "estrutura", source: "OSM · OpenFreeMap" },
   { id: "malha", label: "Malha 3D do campo", family: "analise", source: "GFS · valores brutos" },
   // A única camada do app que não mostra medida, e sim risco declarado por
   // autoridade. Sem unidade de propósito: severidade é classe, não grandeza.
